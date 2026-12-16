@@ -1,0 +1,293 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// DefaultDenied are refused unless TELEGRAM_DENIED_METHODS overrides the list:
+//   - methods that would consume or redirect updates, or log the bot out
+//     (receiving is handled elsewhere);
+//   - getWebhookInfo, which exposes the receiver's webhook URL;
+//   - methods that spend or move the bot's Telegram Stars or gifts.
+var DefaultDenied = []string{
+	"getUpdates", "setWebhook", "deleteWebhook", "getWebhookInfo", "logOut", "close",
+	"sendGift", "giftPremiumSubscription", "upgradeGift", "transferGift",
+	"transferBusinessAccountStars", "refundStarPayment", "editUserStarSubscription",
+}
+
+// inlineOnly are methods whose destination is not a chat_id but an inline or
+// Web App query id. A chat allowlist cannot cover them, so they are refused
+// while TELEGRAM_ALLOWED_CHATS is set.
+var inlineOnly = []string{"answerInlineQuery", "answerWebAppQuery", "savePreparedInlineMessage"}
+
+// targetKeys are params that name a chat or user a call acts on.
+var targetKeys = []string{"chat_id", "user_id"}
+
+var (
+	methodName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
+	fieldName  = regexp.MustCompile(`^[A-Za-z0-9_]{1,64}$`)
+	username   = regexp.MustCompile(`^@[A-Za-z][A-Za-z0-9_]{3,31}$`)
+)
+
+// maxSafeInt is the largest integer a float64 (a JSON number decoded into any)
+// holds exactly. Telegram ids fit in 52 bits.
+const maxSafeInt = 1<<53 - 1
+
+// Policy decides which calls are allowed. Method names are case-insensitive,
+// like the Bot API itself.
+type Policy struct {
+	Allowed        map[string]bool // nil: every method not denied
+	Denied         map[string]bool
+	Chats          map[string]bool // canonical ids / lowercase @usernames; nil: any chat
+	UploadDirs     []string        // nil: upload disabled
+	MaxUploadBytes int64
+}
+
+func lowerSet(items []string) map[string]bool {
+	m := map[string]bool{}
+	for _, s := range items {
+		if s = strings.TrimSpace(s); s != "" {
+			m[strings.ToLower(s)] = true
+		}
+	}
+	return m
+}
+
+func splitList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' || r == '\n' || r == '\t' })
+}
+
+// PolicyFromEnv reads TELEGRAM_ALLOWED_METHODS, TELEGRAM_DENIED_METHODS,
+// TELEGRAM_ALLOWED_CHATS, TELEGRAM_UPLOAD_DIRS and TELEGRAM_MAX_UPLOAD_MB.
+func PolicyFromEnv(getenv func(string) (string, bool)) (*Policy, error) {
+	p := &Policy{Denied: lowerSet(DefaultDenied), MaxUploadBytes: 50 << 20}
+	if v, ok := getenv("TELEGRAM_ALLOWED_METHODS"); ok && strings.TrimSpace(v) != "" {
+		p.Allowed = lowerSet(splitList(v))
+		for m := range p.Allowed {
+			if !methodName.MatchString(m) {
+				return nil, fmt.Errorf("TELEGRAM_ALLOWED_METHODS: invalid method %q", m)
+			}
+		}
+	}
+	if v, ok := getenv("TELEGRAM_DENIED_METHODS"); ok {
+		p.Denied = lowerSet(splitList(v)) // set but empty: deny nothing
+	}
+	if v, ok := getenv("TELEGRAM_ALLOWED_CHATS"); ok && strings.TrimSpace(v) != "" {
+		p.Chats = map[string]bool{}
+		for _, c := range splitList(v) {
+			id, err := canonicalTarget(c)
+			if err != nil {
+				return nil, fmt.Errorf("TELEGRAM_ALLOWED_CHATS: %w", err)
+			}
+			p.Chats[id] = true
+		}
+	}
+	if v, ok := getenv("TELEGRAM_UPLOAD_DIRS"); ok && strings.TrimSpace(v) != "" {
+		for _, d := range filepath.SplitList(v) {
+			if d = strings.TrimSpace(d); d == "" {
+				continue
+			}
+			abs, err := filepath.Abs(expandHome(d))
+			if err != nil {
+				return nil, err
+			}
+			real, err := filepath.EvalSymlinks(abs)
+			if err != nil {
+				return nil, fmt.Errorf("TELEGRAM_UPLOAD_DIRS: %w", err)
+			}
+			if real == string(filepath.Separator) || pseudoFS(real) {
+				return nil, fmt.Errorf("TELEGRAM_UPLOAD_DIRS: %s is not allowed", d)
+			}
+			p.UploadDirs = append(p.UploadDirs, real)
+		}
+	}
+	if v, ok := getenv("TELEGRAM_MAX_UPLOAD_MB"); ok && strings.TrimSpace(v) != "" {
+		mb, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil || mb <= 0 || mb > 2000 {
+			return nil, fmt.Errorf("TELEGRAM_MAX_UPLOAD_MB: want 1..2000, got %q", v)
+		}
+		p.MaxUploadBytes = mb << 20
+	}
+	return p, nil
+}
+
+func expandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, p[1:])
+		}
+	}
+	return p
+}
+
+// pseudoFS reports paths under Linux kernel filesystems: /proc/self/environ
+// would hand out the token when it is passed in the environment.
+func pseudoFS(p string) bool {
+	for _, root := range []string{"/proc", "/sys", "/dev"} {
+		if p == root || strings.HasPrefix(p, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Policy) CheckMethod(method string) error {
+	if !methodName.MatchString(method) {
+		return fmt.Errorf("invalid method name %q", method)
+	}
+	m := strings.ToLower(method)
+	if p.Denied[m] {
+		return fmt.Errorf("method %s is denied by this server's policy", method)
+	}
+	if p.Allowed != nil && !p.Allowed[m] {
+		return fmt.Errorf("method %s is not in TELEGRAM_ALLOWED_METHODS", method)
+	}
+	if p.Chats != nil {
+		for _, im := range inlineOnly {
+			if strings.EqualFold(method, im) {
+				return fmt.Errorf("method %s has no chat_id, so it is refused while TELEGRAM_ALLOWED_CHATS is set", method)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckTargets enforces TELEGRAM_ALLOWED_CHATS on chat_id and user_id, and
+// rewrites them to the canonical form it checked, so Telegram gets exactly the
+// value that was allowed. Keys that differ from a target key only in case are
+// refused rather than guessed at.
+func (p *Policy) CheckTargets(params map[string]any) error {
+	for k := range params {
+		for _, t := range targetKeys {
+			if k != t && strings.EqualFold(k, t) {
+				return fmt.Errorf("param %q: use %q", k, t)
+			}
+		}
+	}
+	if p.Chats == nil {
+		return nil
+	}
+	if _, ok := params["inline_message_id"]; ok {
+		return errors.New("inline_message_id is refused while TELEGRAM_ALLOWED_CHATS is set; edit by chat_id and message_id")
+	}
+	for _, k := range targetKeys {
+		v, ok := params[k]
+		if !ok {
+			continue
+		}
+		id, err := targetString(v)
+		if err != nil {
+			return fmt.Errorf("%s: %w", k, err)
+		}
+		if !p.Chats[id] {
+			return fmt.Errorf("%s %s is not in TELEGRAM_ALLOWED_CHATS", k, id)
+		}
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
+			params[k] = n
+		} else {
+			params[k] = id
+		}
+	}
+	return nil
+}
+
+// canonicalTarget normalises a chat or user id: integers in decimal without
+// leading zeros or "+", @usernames in lower case.
+func canonicalTarget(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if n > maxSafeInt || n < -maxSafeInt {
+			return "", fmt.Errorf("id %s out of range", s)
+		}
+		return strconv.FormatInt(n, 10), nil
+	}
+	if username.MatchString(s) {
+		return strings.ToLower(s), nil
+	}
+	return "", fmt.Errorf("%q is neither a numeric id nor an @username", s)
+}
+
+func targetString(v any) (string, error) {
+	switch v := v.(type) {
+	case string:
+		return canonicalTarget(v)
+	case float64:
+		if math.IsNaN(v) || math.Abs(v) > maxSafeInt || v != math.Trunc(v) {
+			return "", fmt.Errorf("%v is not a valid id", v)
+		}
+		return strconv.FormatInt(int64(v), 10), nil
+	case int64:
+		return canonicalTarget(strconv.FormatInt(v, 10))
+	case int:
+		return canonicalTarget(strconv.Itoa(v))
+	default:
+		return "", fmt.Errorf("must be a number or @username, got %T", v)
+	}
+}
+
+// CheckFileField validates a multipart field name for a local file.
+func CheckFileField(field string, params map[string]any) error {
+	if !fieldName.MatchString(field) {
+		return fmt.Errorf("invalid file field %q", field)
+	}
+	for _, t := range []string{"chat_id", "user_id", "inline_message_id"} {
+		if strings.EqualFold(field, t) {
+			return fmt.Errorf("file field %q is not allowed", field)
+		}
+	}
+	for k := range params {
+		if strings.EqualFold(k, field) {
+			return fmt.Errorf("%q is both a param and a file", field)
+		}
+	}
+	return nil
+}
+
+// ResolveUpload returns the real path of a file allowed for upload.
+func (p *Policy) ResolveUpload(path string) (string, error) {
+	if len(p.UploadDirs) == 0 {
+		return "", errors.New("uploads are disabled: set TELEGRAM_UPLOAD_DIRS")
+	}
+	if path == "" {
+		return "", errors.New("empty file path")
+	}
+	abs, err := filepath.Abs(expandHome(path))
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	if pseudoFS(real) {
+		return "", fmt.Errorf("%s is not allowed", path)
+	}
+	inside := false
+	for _, d := range p.UploadDirs {
+		if rel, err := filepath.Rel(d, real); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			inside = true
+			break
+		}
+	}
+	if !inside {
+		return "", fmt.Errorf("%s is outside TELEGRAM_UPLOAD_DIRS", path)
+	}
+	st, err := os.Stat(real)
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if st.Size() > p.MaxUploadBytes {
+		return "", fmt.Errorf("%s is %d bytes, over the %d byte limit", path, st.Size(), p.MaxUploadBytes)
+	}
+	return real, nil
+}
