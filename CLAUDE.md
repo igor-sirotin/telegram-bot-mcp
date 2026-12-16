@@ -4,7 +4,7 @@ Local stdio MCP server for the Telegram Bot API (Go, official `github.com/modelc
 
 - Two generic tools, `call` and `upload`. Don't add per-method tools: the point is full API coverage without code changes.
 - Built for sending. Keep the update/webhook methods and the Stars-spending methods in `DefaultDenied`; updates are received elsewhere.
-- Security model: `TELEGRAM_ALLOWED_CHATS` is the guard against prompt injection exfiltrating data. Any new param or method that names a destination other than `chat_id`/`user_id` must be covered by `Policy` (see `CheckTargets`, `inlineOnly`). Uploads stay off unless `TELEGRAM_UPLOAD_DIRS` is set.
+- Security model: `TELEGRAM_ALLOWED_CHATS` is the guard against prompt injection exfiltrating data. Any new param or method that names a destination other than `chat_id`/`user_id` must be covered by `Policy` (see `CheckTargets`, `inlineOnly`). Uploads by local path stay off unless `TELEGRAM_ALLOWED_CHATS` or `TELEGRAM_UPLOAD_DIRS` is set; inline text/base64 always works.
 - `go vet ./...`, `go test -race ./...`, `gofmt`. CI runs all of them on PRs.
 - Tests use the fake Bot API in `server_test.go`; never hit the real API in tests.
 - stdout is the MCP channel: log to stderr only.

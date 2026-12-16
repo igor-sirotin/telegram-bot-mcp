@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -18,9 +20,16 @@ type CallInput struct {
 }
 
 type UploadInput struct {
-	Method string            `json:"method" jsonschema:"Bot API method that takes an InputFile, e.g. sendDocument, sendPhoto, sendVideo, sendAudio, sendMediaGroup"`
-	Params map[string]any    `json:"params,omitempty" jsonschema:"other method parameters, e.g. chat_id, caption, parse_mode; for sendMediaGroup reference files as attach://<name> in media"`
-	Files  map[string]string `json:"files" jsonschema:"form field (photo, document, ... or an attach:// name) to absolute local file path"`
+	Method string                `json:"method" jsonschema:"Bot API method that takes an InputFile, e.g. sendDocument, sendPhoto, sendVideo, sendAudio, sendMediaGroup"`
+	Params map[string]any        `json:"params,omitempty" jsonschema:"other method parameters, e.g. chat_id, caption, parse_mode; for sendMediaGroup reference files as attach://<name> in media"`
+	Files  map[string]UploadFile `json:"files" jsonschema:"form field (photo, document, ... or an attach:// name) to the file to send"`
+}
+
+type UploadFile struct {
+	Path     string `json:"path,omitempty" jsonschema:"absolute path of a local file"`
+	Text     string `json:"text,omitempty" jsonschema:"file content as UTF-8 text, e.g. a report you wrote (CSV, Markdown, JSON)"`
+	Base64   string `json:"base64,omitempty" jsonschema:"file content as standard base64, for small binary files"`
+	Filename string `json:"filename,omitempty" jsonschema:"file name shown in Telegram, e.g. report.md; defaults to the path's base name, required for text and base64"`
 }
 
 // maxFiles matches the largest media group Telegram accepts.
@@ -54,14 +63,12 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 		return result(res, err), nil, nil
 	})
 
-	if len(p.UploadDirs) == 0 {
-		return s // uploads are off until TELEGRAM_UPLOAD_DIRS names where files may come from
-	}
-
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "upload",
-		Description: "Call a Telegram Bot API method that sends local files (multipart upload), " +
-			"e.g. sendDocument with files {\"document\": \"/path/report.pdf\"}. Returns the method's result." +
+		Description: "Call a Telegram Bot API method that sends files (multipart upload). Each file is given exactly one of: " +
+			"path (a local file), text (content you write, e.g. a report) or base64 (small binary content). " +
+			"Example: sendDocument with params {\"chat_id\": ..., \"caption\": \"Report\"} and files " +
+			"{\"document\": {\"text\": \"...\", \"filename\": \"report.md\"}}. Returns the method's result." +
 			uploadNote(p),
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Upload files via Telegram Bot API",
@@ -79,30 +86,33 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 			return toolError(errors.New("chat_id is required while TELEGRAM_ALLOWED_CHATS is set")), nil, nil
 		}
 		if len(in.Files) == 0 {
-			return toolError(errors.New("files is empty; use call for methods without local files")), nil, nil
+			return toolError(errors.New("files is empty; use call for methods without files")), nil, nil
 		}
 		if len(in.Files) > maxFiles {
 			return toolError(fmt.Errorf("at most %d files per call", maxFiles)), nil, nil
 		}
-		files := make(map[string]string, len(in.Files))
+		fieldNames := make([]string, 0, len(in.Files))
+		for field := range in.Files {
+			fieldNames = append(fieldNames, field)
+		}
+		sort.Strings(fieldNames) // stable part order
+		parts := make([]UploadPart, 0, len(in.Files))
 		var total int64
-		for field, path := range in.Files {
+		for _, field := range fieldNames {
 			if err := CheckFileField(field, in.Params); err != nil {
 				return toolError(err), nil, nil
 			}
-			real, err := p.ResolveUpload(path)
+			part, size, err := p.preparePart(field, in.Files[field])
 			if err != nil {
-				return toolError(err), nil, nil
+				return toolError(fmt.Errorf("files.%s: %w", field, err)), nil, nil
 			}
-			if st, err := os.Stat(real); err == nil {
-				total += st.Size()
-			}
-			files[field] = real
+			total += size
+			parts = append(parts, part)
 		}
 		if total > p.MaxUploadBytes {
 			return toolError(fmt.Errorf("files total %d bytes, over the %d byte limit", total, p.MaxUploadBytes)), nil, nil
 		}
-		res, err := c.Upload(ctx, in.Method, in.Params, files, p.MaxUploadBytes)
+		res, err := c.Upload(ctx, in.Method, in.Params, parts, p.MaxUploadBytes)
 		return result(res, err), nil, nil
 	})
 
@@ -127,7 +137,72 @@ func policyNote(p *Policy) string {
 }
 
 func uploadNote(p *Policy) string {
-	return policyNote(p) + fmt.Sprintf(" Files must be under %s, at most %d MB in total.", strings.Join(p.UploadDirs, ", "), p.MaxUploadBytes>>20)
+	note := policyNote(p) + fmt.Sprintf(" At most %d files, %d MB in total.", maxFiles, p.MaxUploadBytes>>20)
+	switch {
+	case !p.PathUploads():
+		note += " Local paths are disabled on this server; pass text or base64."
+	case len(p.UploadDirs) > 0:
+		note += " Local paths must be under " + strings.Join(p.UploadDirs, ", ") + "."
+	}
+	return note
+}
+
+// preparePart turns one files entry into an UploadPart and its size.
+func (p *Policy) preparePart(field string, f UploadFile) (UploadPart, int64, error) {
+	set := 0
+	for _, v := range []string{f.Path, f.Text, f.Base64} {
+		if v != "" {
+			set++
+		}
+	}
+	if set != 1 {
+		return UploadPart{}, 0, errors.New("give exactly one of path, text, base64")
+	}
+	part := UploadPart{Field: field}
+	switch {
+	case f.Path != "":
+		real, err := p.ResolveUpload(f.Path)
+		if err != nil {
+			return UploadPart{}, 0, err
+		}
+		st, err := os.Stat(real)
+		if err != nil {
+			return UploadPart{}, 0, err
+		}
+		part.Path = real
+		part.Filename = filepath.Base(real)
+		if f.Filename != "" {
+			part.Filename = f.Filename
+		}
+		return withFilename(part, st.Size())
+	case f.Text != "":
+		part.Data = []byte(f.Text)
+	default:
+		if int64(base64.StdEncoding.DecodedLen(len(f.Base64))) > p.MaxUploadBytes+3 {
+			return UploadPart{}, 0, fmt.Errorf("base64 content is over the %d byte limit", p.MaxUploadBytes)
+		}
+		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(f.Base64))
+		if err != nil {
+			return UploadPart{}, 0, fmt.Errorf("invalid base64: %w", err)
+		}
+		part.Data = data
+	}
+	if f.Filename == "" {
+		return UploadPart{}, 0, errors.New("filename is required for text and base64 content")
+	}
+	part.Filename = f.Filename
+	return withFilename(part, int64(len(part.Data)))
+}
+
+// withFilename validates the name Telegram shows: a plain file name, no
+// directories or control characters.
+func withFilename(part UploadPart, size int64) (UploadPart, int64, error) {
+	name := part.Filename
+	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\\") ||
+		strings.IndexFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return UploadPart{}, 0, fmt.Errorf("invalid filename %q", name)
+	}
+	return part, size, nil
 }
 
 func keys(m map[string]bool) string {

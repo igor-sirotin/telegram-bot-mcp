@@ -46,7 +46,7 @@ type Policy struct {
 	Allowed        map[string]bool // nil: every method not denied
 	Denied         map[string]bool
 	Chats          map[string]bool // canonical ids / lowercase @usernames; nil: any chat
-	UploadDirs     []string        // nil: upload disabled
+	UploadDirs     []string        // nil: no folder restriction (see ResolveUpload)
 	MaxUploadBytes int64
 }
 
@@ -250,13 +250,24 @@ func CheckFileField(field string, params map[string]any) error {
 	return nil
 }
 
+// PathUploads reports whether upload may read local files by path. Either
+// TELEGRAM_UPLOAD_DIRS names where they may come from, or
+// TELEGRAM_ALLOWED_CHATS limits where they can go; with neither, a prompt
+// injection could send any file to any chat.
+func (p *Policy) PathUploads() bool {
+	return len(p.UploadDirs) > 0 || p.Chats != nil
+}
+
 // ResolveUpload returns the real path of a file allowed for upload.
 func (p *Policy) ResolveUpload(path string) (string, error) {
-	if len(p.UploadDirs) == 0 {
-		return "", errors.New("uploads are disabled: set TELEGRAM_UPLOAD_DIRS")
+	if !p.PathUploads() {
+		return "", errors.New("uploads by path need TELEGRAM_ALLOWED_CHATS or TELEGRAM_UPLOAD_DIRS; pass the content inline instead")
 	}
 	if path == "" {
 		return "", errors.New("empty file path")
+	}
+	if !filepath.IsAbs(expandHome(path)) {
+		return "", fmt.Errorf("%s: use an absolute path", path)
 	}
 	abs, err := filepath.Abs(expandHome(path))
 	if err != nil {
@@ -269,7 +280,7 @@ func (p *Policy) ResolveUpload(path string) (string, error) {
 	if pseudoFS(real) {
 		return "", fmt.Errorf("%s is not allowed", path)
 	}
-	inside := false
+	inside := len(p.UploadDirs) == 0
 	for _, d := range p.UploadDirs {
 		if rel, err := filepath.Rel(d, real); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			inside = true

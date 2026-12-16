@@ -64,8 +64,8 @@ func main() {
 	if policy.Chats == nil {
 		log.Print("warning: TELEGRAM_ALLOWED_CHATS is not set; calls may target any chat the bot can reach")
 	}
-	if len(policy.UploadDirs) == 0 {
-		log.Print("upload tool disabled: TELEGRAM_UPLOAD_DIRS is not set")
+	if !policy.PathUploads() {
+		log.Print("uploads by local path disabled: set TELEGRAM_ALLOWED_CHATS or TELEGRAM_UPLOAD_DIRS (inline content still works)")
 	}
 
 	server := NewServer(client, policy)

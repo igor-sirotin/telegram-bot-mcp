@@ -14,7 +14,7 @@ bot's Telegram Stars (`sendGift`, `giftPremiumSubscription`, `upgradeGift`, `tra
 | Tool | What it does |
 | --- | --- |
 | `call` | Calls any Bot API method by name with JSON params: `sendMessage` (HTML or MarkdownV2, entities, inline keyboards, link previews), `editMessageText`, `sendPoll`, `setMessageReaction`, `pinChatMessage`, `setMyCommands`, ... New API methods work without a new release. Files already on Telegram or on a URL go here as a `file_id` or URL string. |
-| `upload` | Only when `TELEGRAM_UPLOAD_DIRS` is set. Same, as `multipart/form-data` with local files (up to 10, streamed): `{"method": "sendDocument", "params": {"chat_id": -100123, "caption": "Report"}, "files": {"document": "/Users/me/report.pdf"}}`. For `sendMediaGroup`, name the files and reference them as `attach://<name>` in `media`. |
+| `upload` | Same, as `multipart/form-data` with up to 10 files. Each file is one of `{"text": "...", "filename": "report.md"}` (content Claude wrote), `{"base64": "...", "filename": "chart.png"}` (small binaries) or `{"path": "/Users/me/report.pdf"}` (a local file, streamed). Example: `{"method": "sendDocument", "params": {"chat_id": -100123, "caption": "Report"}, "files": {"document": {"text": "# Daily\n...", "filename": "daily.md"}}}`. For `sendMediaGroup`, name the files and reference them as `attach://<name>` in `media`. |
 
 Both return Telegram's `result` as JSON, or the API error (`429 ... retry after 7s`) as a tool error.
 
@@ -47,14 +47,25 @@ Or set `TELEGRAM_BOT_TOKEN` in the server's `env`. The env var wins when both ex
       "command": "/Users/me/go/bin/telegram-bot-mcp",
       "env": {
         "TELEGRAM_ALLOWED_CHATS": "-1001234567890, 123456789",
-        "TELEGRAM_UPLOAD_DIRS": "/Users/me/Reports"
+        "TELEGRAM_ALLOWED_METHODS": "sendMessage, editMessageText, sendDocument, sendPhoto"
       }
     }
   }
 }
 ```
 
-Restart Claude Desktop afterwards.
+Without installing, `go run` builds and caches it on first start (Claude Desktop doesn't see your shell's `PATH`, so
+use the absolute path to `go`; pin a version):
+
+```json
+"telegram": {
+  "command": "/opt/homebrew/bin/go",
+  "args": ["run", "github.com/igor-sirotin/telegram-bot-mcp@v0.1.0"],
+  "env": { "TELEGRAM_ALLOWED_CHATS": "-1001234567890" }
+}
+```
+
+Restart Claude Desktop afterwards. Don't pass the token as an argument: arguments are visible to every process in `ps`.
 
 ### Claude Code
 
@@ -75,7 +86,7 @@ All optional except the token.
 | `TELEGRAM_ALLOWED_CHATS` | any | Comma-separated chat and user ids (numeric, or `@channel`) that calls may target. See below. |
 | `TELEGRAM_ALLOWED_METHODS` | any | Comma-separated method allowlist, e.g. `sendMessage,sendDocument,editMessageText`. |
 | `TELEGRAM_DENIED_METHODS` | the list above | Methods that are always refused. Replaces the default list; an empty string denies nothing. |
-| `TELEGRAM_UPLOAD_DIRS` | unset: no `upload` tool | Path list (`:`-separated) that `upload` may read from. Symlinks are resolved before the check; `/`, `/proc`, `/sys` and `/dev` are refused. |
+| `TELEGRAM_UPLOAD_DIRS` | unset | Optional path list (`:`-separated) that `upload` may read local files from. Symlinks are resolved before the check; `/`, `/proc`, `/sys` and `/dev` are refused. |
 | `TELEGRAM_MAX_UPLOAD_MB` | `50` | Total size limit per upload call (Telegram's own limit is 50 MB; raise it only for a local Bot API server). |
 | `TELEGRAM_API_URL` | `https://api.telegram.org` | For a [local Bot API server](https://github.com/tdlib/telegram-bot-api) or tests. |
 
@@ -86,6 +97,8 @@ With `TELEGRAM_ALLOWED_CHATS` set:
 - `chat_id` and `user_id` must be in the list. The server sends the canonical value it checked (`"-0100"` becomes `-100`,
   `@Channel` becomes `@channel`), and refuses keys like `Chat_ID`.
 - `upload` requires a `chat_id`.
+- `upload` may read local files by absolute path (anywhere, or only under `TELEGRAM_UPLOAD_DIRS` if set). With neither
+  setting, uploads by path are off and only inline `text`/`base64` content works.
 - Calls with `inline_message_id`, and `answerInlineQuery`, `answerWebAppQuery`, `savePreparedInlineMessage` are refused:
   their destination isn't a chat id, so the list can't cover them.
 - Methods with no target at all (`getMe`, `setMyCommands`, `answerCallbackQuery`, ...) still work.
@@ -101,8 +114,9 @@ since admin methods (`deleteMessage`, `banChatMember`, `createChatInviteLink`, .
   and its format is checked at startup so it can't change the path. `getWebhookInfo` is denied so the receiver's
   webhook URL isn't exposed either.
 - Only HTTPS to the API (plain HTTP only to a loopback Bot API server); redirects are not followed.
-- Uploads read only regular files inside `TELEGRAM_UPLOAD_DIRS` after resolving symlinks, re-check the opened file,
-  never send more than the size limit, and never read `/proc` (where `/proc/self/environ` would hold an env token).
+- Uploads by path need a chat allowlist or `TELEGRAM_UPLOAD_DIRS`, take absolute paths only, resolve symlinks before
+  checking, read only regular files, re-check the opened file, never send more than the size limit, and never read
+  `/proc`, `/sys` or `/dev` (`/proc/self/environ` would hold an env token). Inline content touches no files at all.
 - No telemetry, no other network calls. Dependencies: the official [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk)
   and the standard library. CI runs `go mod verify` and `govulncheck`; workflow actions are pinned to commit SHAs.
 - Logs go to stderr; stdout is the MCP channel. Requests and message contents are never logged.
