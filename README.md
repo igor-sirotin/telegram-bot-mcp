@@ -16,6 +16,11 @@ bot's Telegram Stars (`sendGift`, `giftPremiumSubscription`, `upgradeGift`, `tra
 | `call` | Calls any Bot API method by name with JSON params: `sendMessage` (HTML or MarkdownV2, entities, inline keyboards, link previews), `editMessageText`, `sendPoll`, `setMessageReaction`, `pinChatMessage`, `setMyCommands`, ... New API methods work without a new release. Files already on Telegram or on a URL go here as a `file_id` or URL string. |
 | `upload` | Same, as `multipart/form-data` with up to 10 files. Each file is one of `{"text": "...", "filename": "report.md"}` (content Claude wrote), `{"base64": "...", "filename": "chart.png"}` (small binaries) or `{"path": "/Users/me/report.pdf"}` (a local file, streamed). Example: `{"method": "sendDocument", "params": {"chat_id": -100123, "caption": "Report"}, "files": {"document": {"text": "# Daily\n...", "filename": "daily.md"}}}`. For `sendMediaGroup`, name the files and reference them as `attach://<name>` in `media`. |
 
+Rich messages (Bot API 10.2+): `call` with `sendRichMessage` and `rich_message: {"html": "<h2>Report</h2><table>...</table>"}`
+(or `"markdown"`). Inline media is `rich_message.media: [{"id": "chart", "media": {"type": "photo", "media": "attach://chart"}}]`,
+placed with `<img src="tg://photo?id=chart">`; send it through `upload` with `files: {"chart": {...}}` for a local or
+generated image.
+
 Both return Telegram's `result` as JSON, or the API error (`429 ... retry after 7s`) as a tool error.
 
 ## Install

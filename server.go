@@ -45,6 +45,10 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 		Description: "Call any Telegram Bot API method with JSON parameters and return its result. " +
 			"Use this for sending and editing messages (rich formatting via parse_mode HTML or MarkdownV2, or entities), " +
 			"polls, reactions, pins, chat and bot settings, and any other method. " +
+			"For long formatted posts (headings, lists, tables, code blocks, expandable sections, inline photos) use sendRichMessage " +
+			"with rich_message {\"html\": \"<h2>..</h2><ul><li>..</li></ul><table>..</table>\"} (or \"markdown\"); " +
+			"inline media goes in rich_message.media as [{\"id\": \"x\", \"media\": {\"type\": \"photo\", \"media\": \"<url or file_id>\"}}] " +
+			"and is placed with <img src=\"tg://photo?id=x\">; for a local image use upload with media \"attach://x\". " +
 			"Files already on Telegram or reachable by URL can be passed as a file_id or URL string here; use upload for local files." +
 			policyNote(p),
 		Annotations: &mcp.ToolAnnotations{
