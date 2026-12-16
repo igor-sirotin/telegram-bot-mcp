@@ -4,21 +4,33 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
+const (
+	callTimeout   = 60 * time.Second
+	uploadTimeout = 10 * time.Minute
+	maxResponse   = 16 << 20
+)
+
+var tokenFormat = regexp.MustCompile(`^[0-9]{1,20}:[A-Za-z0-9_-]{20,100}$`)
+
 // Client is a minimal Telegram Bot API client: one HTTP POST per method call.
 type Client struct {
-	BaseURL string // e.g. https://api.telegram.org
-	Token   string
-	HTTP    *http.Client
+	baseURL string // e.g. https://api.telegram.org
+	token   string
+	http    *http.Client
 }
 
 // APIError is an error returned by the Bot API ("ok": false).
@@ -48,12 +60,35 @@ type apiResponse struct {
 	} `json:"parameters"`
 }
 
-func NewClient(baseURL, token string) *Client {
-	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		Token:   token,
-		HTTP:    &http.Client{Timeout: 2 * time.Minute},
+// NewClient checks the token format (it becomes part of the URL path) and
+// that the API is reached over HTTPS, or plain HTTP only on loopback.
+func NewClient(baseURL, token string) (*Client, error) {
+	if !tokenFormat.MatchString(token) {
+		return nil, errors.New("bot token has an unexpected format (want <digits>:<secret> from @BotFather)")
 	}
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return nil, fmt.Errorf("invalid API URL %q", baseURL)
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
+		return nil, fmt.Errorf("API URL %q: use https (plain http only on loopback)", baseURL)
+	}
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		token:   token,
+		http: &http.Client{
+			// The Bot API never redirects; don't carry a request elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Call invokes a method with a JSON body and returns the raw "result".
@@ -65,66 +100,104 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any)
 	if err != nil {
 		return nil, fmt.Errorf("encode params: %w", err)
 	}
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
 	return c.do(ctx, method, "application/json", bytes.NewReader(body))
 }
 
 // Upload invokes a method as multipart/form-data. files maps a form field
-// (e.g. "photo", "document", or an attach:// name) to a local file path.
-// Non-string params are JSON-encoded, as the Bot API expects.
-func (c *Client) Upload(ctx context.Context, method string, params map[string]any, files map[string]string) (json.RawMessage, error) {
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
+// (e.g. "photo", "document", or an attach:// name) to a local file path that
+// the caller has already checked. Non-string params are JSON-encoded, as the
+// Bot API expects; null params are left out. Files are streamed, not buffered.
+func (c *Client) Upload(ctx context.Context, method string, params map[string]any, files map[string]string, maxBytes int64) (json.RawMessage, error) {
+	fields := make(map[string]string, len(params))
 	for k, v := range params {
-		var s string
 		switch v := v.(type) {
+		case nil:
+			continue
 		case string:
-			s = v
+			fields[k] = v
 		default:
 			b, err := json.Marshal(v)
 			if err != nil {
 				return nil, fmt.Errorf("encode param %q: %w", k, err)
 			}
-			s = string(b)
-		}
-		if err := w.WriteField(k, s); err != nil {
-			return nil, err
+			fields[k] = string(b)
 		}
 	}
+
+	// Open everything up front so errors surface before any bytes are sent,
+	// and re-check what was opened: the path may have changed since it was
+	// resolved.
+	opened := map[string]*os.File{}
+	defer func() {
+		for _, f := range opened {
+			f.Close()
+		}
+	}()
 	for field, path := range files {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
 		}
-		part, err := w.CreateFormFile(field, filepath.Base(path))
-		if err == nil {
-			_, err = io.Copy(part, f)
-		}
-		f.Close()
+		opened[field] = f
+		st, err := f.Stat()
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", path, err)
+			return nil, err
+		}
+		if !st.Mode().IsRegular() || st.Size() > maxBytes {
+			return nil, fmt.Errorf("%s changed since it was checked", path)
 		}
 	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return c.do(ctx, method, w.FormDataContentType(), &buf)
+
+	pr, pw := io.Pipe()
+	w := multipart.NewWriter(pw)
+	go func() {
+		err := func() error {
+			for k, v := range fields {
+				if err := w.WriteField(k, v); err != nil {
+					return err
+				}
+			}
+			for field, f := range opened {
+				part, err := w.CreateFormFile(field, filepath.Base(files[field]))
+				if err != nil {
+					return err
+				}
+				// Never send more than was allowed, even if the file grows.
+				if _, err := io.Copy(part, io.LimitReader(f, maxBytes)); err != nil {
+					return fmt.Errorf("read %s: %w", files[field], err)
+				}
+			}
+			return w.Close()
+		}()
+		pw.CloseWithError(err)
+	}()
+
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	defer cancel()
+	res, err := c.do(ctx, method, w.FormDataContentType(), pr)
+	pr.Close() // unblock the writer if the request ended early
+	return res, err
 }
 
 func (c *Client) do(ctx context.Context, method, contentType string, body io.Reader) (json.RawMessage, error) {
-	url := c.BaseURL + "/bot" + c.Token + "/" + method
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/bot"+c.token+"/"+method, body)
 	if err != nil {
 		return nil, c.redact(err)
 	}
 	req.Header.Set("Content-Type", contentType)
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, c.redact(err)
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		return nil, c.redact(err)
+	}
+	if len(raw) > maxResponse {
+		return nil, fmt.Errorf("telegram %s: response over %d bytes", method, maxResponse)
 	}
 	var r apiResponse
 	if err := json.Unmarshal(raw, &r); err != nil {
@@ -132,6 +205,9 @@ func (c *Client) do(ctx context.Context, method, contentType string, body io.Rea
 	}
 	if !r.OK {
 		e := &APIError{Method: method, Code: r.ErrorCode, Description: r.Description}
+		if e.Code == 0 {
+			e.Code = resp.StatusCode
+		}
 		if r.Parameters != nil {
 			e.RetryAfter = r.Parameters.RetryAfter
 			if r.Parameters.MigrateToChatID != 0 {
@@ -145,8 +221,11 @@ func (c *Client) do(ctx context.Context, method, contentType string, body io.Rea
 
 // redact strips the bot token from errors: net/http errors include the URL.
 func (c *Client) redact(err error) error {
-	if err == nil || c.Token == "" {
-		return err
+	if err == nil {
+		return nil
 	}
-	return fmt.Errorf("%s", strings.ReplaceAll(err.Error(), c.Token, "<token>"))
+	msg := err.Error()
+	msg = strings.ReplaceAll(msg, c.token, "<token>")
+	msg = strings.ReplaceAll(msg, url.PathEscape(c.token), "<token>")
+	return errors.New(msg)
 }

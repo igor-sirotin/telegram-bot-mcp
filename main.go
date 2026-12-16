@@ -11,12 +11,23 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"runtime/debug"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-var version = "dev"
+var version = ""
+
+func init() {
+	if version != "" {
+		return // set with -ldflags "-X main.version=..."
+	}
+	version = "dev"
+	if bi, ok := debug.ReadBuildInfo(); ok && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+		version = bi.Main.Version // go install ...@vX.Y.Z
+	}
+}
 
 const defaultKeychainService = "telegram-bot-mcp"
 
@@ -46,7 +57,18 @@ func main() {
 		baseURL = v
 	}
 
-	server := NewServer(NewClient(baseURL, token), policy)
+	client, err := NewClient(baseURL, token)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if policy.Chats == nil {
+		log.Print("warning: TELEGRAM_ALLOWED_CHATS is not set; calls may target any chat the bot can reach")
+	}
+	if len(policy.UploadDirs) == 0 {
+		log.Print("upload tool disabled: TELEGRAM_UPLOAD_DIRS is not set")
+	}
+
+	server := NewServer(client, policy)
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}

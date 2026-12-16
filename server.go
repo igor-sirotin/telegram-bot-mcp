@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -21,6 +22,9 @@ type UploadInput struct {
 	Params map[string]any    `json:"params,omitempty" jsonschema:"other method parameters, e.g. chat_id, caption, parse_mode; for sendMediaGroup reference files as attach://<name> in media"`
 	Files  map[string]string `json:"files" jsonschema:"form field (photo, document, ... or an attach:// name) to absolute local file path"`
 }
+
+// maxFiles matches the largest media group Telegram accepts.
+const maxFiles = 10
 
 func boolPtr(b bool) *bool { return &b }
 
@@ -43,12 +47,16 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 		if err := p.CheckMethod(in.Method); err != nil {
 			return toolError(err), nil, nil
 		}
-		if err := p.CheckChat(in.Params); err != nil {
+		if err := p.CheckTargets(in.Params); err != nil {
 			return toolError(err), nil, nil
 		}
 		res, err := c.Call(ctx, in.Method, in.Params)
 		return result(res, err), nil, nil
 	})
+
+	if len(p.UploadDirs) == 0 {
+		return s // uploads are off until TELEGRAM_UPLOAD_DIRS names where files may come from
+	}
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "upload",
@@ -64,24 +72,37 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 		if err := p.CheckMethod(in.Method); err != nil {
 			return toolError(err), nil, nil
 		}
-		if err := p.CheckChat(in.Params); err != nil {
+		if err := p.CheckTargets(in.Params); err != nil {
 			return toolError(err), nil, nil
+		}
+		if _, ok := in.Params["chat_id"]; p.Chats != nil && !ok {
+			return toolError(errors.New("chat_id is required while TELEGRAM_ALLOWED_CHATS is set")), nil, nil
 		}
 		if len(in.Files) == 0 {
 			return toolError(errors.New("files is empty; use call for methods without local files")), nil, nil
 		}
+		if len(in.Files) > maxFiles {
+			return toolError(fmt.Errorf("at most %d files per call", maxFiles)), nil, nil
+		}
 		files := make(map[string]string, len(in.Files))
+		var total int64
 		for field, path := range in.Files {
-			if _, dup := in.Params[field]; dup {
-				return toolError(fmt.Errorf("%q is both a param and a file", field)), nil, nil
+			if err := CheckFileField(field, in.Params); err != nil {
+				return toolError(err), nil, nil
 			}
 			real, err := p.ResolveUpload(path)
 			if err != nil {
 				return toolError(err), nil, nil
 			}
+			if st, err := os.Stat(real); err == nil {
+				total += st.Size()
+			}
 			files[field] = real
 		}
-		res, err := c.Upload(ctx, in.Method, in.Params, files)
+		if total > p.MaxUploadBytes {
+			return toolError(fmt.Errorf("files total %d bytes, over the %d byte limit", total, p.MaxUploadBytes)), nil, nil
+		}
+		res, err := c.Upload(ctx, in.Method, in.Params, files, p.MaxUploadBytes)
 		return result(res, err), nil, nil
 	})
 
@@ -106,10 +127,7 @@ func policyNote(p *Policy) string {
 }
 
 func uploadNote(p *Policy) string {
-	if p.UploadDirs == nil {
-		return policyNote(p)
-	}
-	return policyNote(p) + " Files must be under: " + strings.Join(p.UploadDirs, ", ") + "."
+	return policyNote(p) + fmt.Sprintf(" Files must be under %s, at most %d MB in total.", strings.Join(p.UploadDirs, ", "), p.MaxUploadBytes>>20)
 }
 
 func keys(m map[string]bool) string {

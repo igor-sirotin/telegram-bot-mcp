@@ -2,6 +2,8 @@ module github.com/igor-sirotin/telegram-bot-mcp
 
 go 1.25.0
 
+toolchain go1.26.12
+
 require github.com/modelcontextprotocol/go-sdk v1.9.1
 
 require (

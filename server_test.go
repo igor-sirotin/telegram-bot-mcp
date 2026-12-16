@@ -15,7 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const testToken = "123456:TEST-token"
+const testToken = "123456:AAE-test_token_for_unit_tests"
 
 // fakeTelegram records requests and answers like the Bot API.
 type fakeTelegram struct {
@@ -81,7 +81,11 @@ func setup(t *testing.T, env map[string]string) (*mcp.ClientSession, *fakeTelegr
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := NewServer(NewClient(ts.URL, testToken), policy)
+	client, err := NewClient(ts.URL, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(client, policy)
 	st, ct := mcp.NewInMemoryTransports()
 	ctx := context.Background()
 	ss, err := server.Connect(ctx, st, nil)
@@ -112,8 +116,8 @@ func callTool(t *testing.T, cs *mcp.ClientSession, name string, args any) (strin
 	return sb.String(), res.IsError
 }
 
-func TestListTools(t *testing.T) {
-	cs, _ := setup(t, nil)
+func toolNames(t *testing.T, cs *mcp.ClientSession) string {
+	t.Helper()
 	res, err := cs.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -122,8 +126,17 @@ func TestListTools(t *testing.T) {
 	for _, tool := range res.Tools {
 		names = append(names, tool.Name)
 	}
-	if strings.Join(names, ",") != "call,upload" {
-		t.Fatalf("tools = %v", names)
+	return strings.Join(names, ",")
+}
+
+func TestListTools(t *testing.T) {
+	cs, _ := setup(t, nil)
+	if got := toolNames(t, cs); got != "call" {
+		t.Fatalf("without TELEGRAM_UPLOAD_DIRS: tools = %s", got)
+	}
+	cs, _ = setup(t, map[string]string{"TELEGRAM_UPLOAD_DIRS": t.TempDir()})
+	if got := toolNames(t, cs); got != "call,upload" {
+		t.Fatalf("with TELEGRAM_UPLOAD_DIRS: tools = %s", got)
 	}
 }
 
@@ -170,7 +183,7 @@ func TestAPIErrors(t *testing.T) {
 
 func TestDefaultDeny(t *testing.T) {
 	cs, fake := setup(t, nil)
-	for _, m := range []string{"getUpdates", "GETUPDATES", "setWebhook", "deleteWebhook", "logOut", "close"} {
+	for _, m := range []string{"getUpdates", "GETUPDATES", "setWebhook", "deleteWebhook", "getWebhookInfo", "logOut", "close", "sendGift", "transferBusinessAccountStars"} {
 		out, isErr := callTool(t, cs, "call", map[string]any{"method": m})
 		if !isErr || !strings.Contains(out, "denied") {
 			t.Fatalf("%s: got %v %s", m, isErr, out)
@@ -268,7 +281,7 @@ func TestMediaGroupAttach(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.png")
 	os.WriteFile(a, []byte("A"), 0o600)
-	cs, fake := setup(t, nil)
+	cs, fake := setup(t, map[string]string{"TELEGRAM_UPLOAD_DIRS": dir})
 	out, isErr := callTool(t, cs, "upload", map[string]any{
 		"method": "sendMediaGroup",
 		"params": map[string]any{"chat_id": -100, "media": []any{map[string]any{"type": "photo", "media": "attach://one"}}},
@@ -284,8 +297,11 @@ func TestMediaGroupAttach(t *testing.T) {
 }
 
 func TestTokenRedacted(t *testing.T) {
-	c := NewClient("http://127.0.0.1:1", testToken) // nothing listens there
-	_, err := c.Call(context.Background(), "sendMessage", nil)
+	c, err := NewClient("http://127.0.0.1:1", testToken) // nothing listens there
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Call(context.Background(), "sendMessage", nil)
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -303,5 +319,154 @@ func TestLoadToken(t *testing.T) {
 	})
 	if err != nil || tok != "abc" {
 		t.Fatalf("%q %v", tok, err)
+	}
+}
+
+func TestTargetsCanonicalised(t *testing.T) {
+	cs, fake := setup(t, map[string]string{"TELEGRAM_ALLOWED_CHATS": "-100, 777, @MyChannel"})
+	for _, chat := range []any{"-0100", " -100 ", "@mychannel", "@MYCHANNEL"} {
+		if out, isErr := callTool(t, cs, "call", map[string]any{"method": "sendMessage", "params": map[string]any{"chat_id": chat, "text": "x"}}); isErr {
+			t.Fatalf("chat %q rejected: %s", chat, out)
+		}
+	}
+	got := []any{}
+	for _, r := range fake.requests {
+		got = append(got, r.JSON["chat_id"])
+	}
+	want := []any{float64(-100), float64(-100), "@mychannel", "@mychannel"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sent chat_ids %v, want %v", got, want)
+		}
+	}
+}
+
+func TestTargetsRefused(t *testing.T) {
+	cs, fake := setup(t, map[string]string{"TELEGRAM_ALLOWED_CHATS": "-100, 777"})
+	cases := []map[string]any{
+		{"method": "sendMessage", "params": map[string]any{"chat_id": 1.5, "text": "x"}},
+		{"method": "sendMessage", "params": map[string]any{"chat_id": 1e300, "text": "x"}},
+		{"method": "sendMessage", "params": map[string]any{"chat_id": "-100abc", "text": "x"}},
+		{"method": "sendMessage", "params": map[string]any{"chat_id": true, "text": "x"}},
+		{"method": "sendMessage", "params": map[string]any{"chat_id": []any{-100}, "text": "x"}},
+		{"method": "sendMessage", "params": map[string]any{"Chat_ID": 555, "chat_id": -100, "text": "x"}},
+		{"method": "banChatMember", "params": map[string]any{"chat_id": -100, "user_id": 555}},
+		{"method": "editMessageText", "params": map[string]any{"inline_message_id": "abc", "text": "x"}},
+		{"method": "answerWebAppQuery", "params": map[string]any{"web_app_query_id": "q", "result": map[string]any{}}},
+		{"method": "answerInlineQuery", "params": map[string]any{"inline_query_id": "q", "results": []any{}}},
+	}
+	for _, c := range cases {
+		if out, isErr := callTool(t, cs, "call", c); !isErr {
+			t.Fatalf("%v allowed: %s", c, out)
+		}
+	}
+	if out, isErr := callTool(t, cs, "call", map[string]any{"method": "banChatMember", "params": map[string]any{"chat_id": -100, "user_id": 777}}); isErr && !strings.Contains(out, "method not found") {
+		t.Fatalf("allowed user refused: %s", out)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("refused calls reached Telegram: %d requests", len(fake.requests))
+	}
+}
+
+func TestUploadPolicy(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.txt")
+	os.WriteFile(small, []byte("hi"), 0o600)
+	big := filepath.Join(dir, "big.bin")
+	os.WriteFile(big, make([]byte, 2<<20), 0o600)
+
+	cs, fake := setup(t, map[string]string{
+		"TELEGRAM_UPLOAD_DIRS":   dir,
+		"TELEGRAM_ALLOWED_CHATS": "-100",
+		"TELEGRAM_MAX_UPLOAD_MB": "1",
+	})
+	many := map[string]string{}
+	for i := 0; i < 11; i++ {
+		many[string(rune('a'+i))] = small
+	}
+	cases := []map[string]any{
+		{"method": "sendDocument", "params": map[string]any{"caption": "no chat"}, "files": map[string]string{"document": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{"chat_id": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{"doc ument": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100, "Document": "x"}, "files": map[string]string{"document": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{"document": big}},
+		{"method": "sendMediaGroup", "params": map[string]any{"chat_id": -100}, "files": many},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{}},
+	}
+	for _, c := range cases {
+		if out, isErr := callTool(t, cs, "upload", c); !isErr {
+			t.Fatalf("%v allowed: %s", c, out)
+		}
+	}
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": "-100", "caption": nil},
+		"files":  map[string]string{"document": small},
+	}); isErr {
+		t.Fatalf("valid upload refused: %s", out)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("requests = %d", len(fake.requests))
+	}
+	if _, ok := fake.requests[0].Fields["caption"]; ok {
+		t.Fatalf("null param sent: %v", fake.requests[0].Fields)
+	}
+}
+
+func TestPolicyConfigErrors(t *testing.T) {
+	bad := []map[string]string{
+		{"TELEGRAM_ALLOWED_CHATS": "-100, my channel"},
+		{"TELEGRAM_ALLOWED_CHATS": "99999999999999999999"},
+		{"TELEGRAM_ALLOWED_METHODS": "send/Message"},
+		{"TELEGRAM_UPLOAD_DIRS": "/"},
+		{"TELEGRAM_UPLOAD_DIRS": "/proc"},
+		{"TELEGRAM_UPLOAD_DIRS": "/does/not/exist"},
+		{"TELEGRAM_MAX_UPLOAD_MB": "0"},
+		{"TELEGRAM_MAX_UPLOAD_MB": "lots"},
+	}
+	for _, env := range bad {
+		if _, err := PolicyFromEnv(func(k string) (string, bool) { v, ok := env[k]; return v, ok }); err == nil {
+			t.Fatalf("%v accepted", env)
+		}
+	}
+}
+
+func TestClientConfig(t *testing.T) {
+	for _, tc := range []struct{ url, token string }{
+		{"http://api.telegram.org", testToken},
+		{"ftp://localhost", testToken},
+		{"https://user:pw@api.telegram.org", testToken},
+		{"https://api.telegram.org", "not-a-token"},
+		{"https://api.telegram.org", "123:short"},
+		{"https://api.telegram.org", "123:AAE-test_token_for_unit_tests/../x"},
+	} {
+		if _, err := NewClient(tc.url, tc.token); err == nil {
+			t.Fatalf("NewClient(%q, %q) accepted", tc.url, tc.token)
+		}
+	}
+	for _, u := range []string{"https://api.telegram.org", "http://127.0.0.1:8081", "http://localhost:8081", "http://[::1]:8081"} {
+		if _, err := NewClient(u, testToken); err != nil {
+			t.Fatalf("NewClient(%q): %v", u, err)
+		}
+	}
+}
+
+func TestNoRedirect(t *testing.T) {
+	var hits int
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer elsewhere.Close()
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+	c, err := NewClient(redirector.URL, testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Call(context.Background(), "sendMessage", nil); err == nil {
+		t.Fatal("expected error")
+	}
+	if hits != 0 {
+		t.Fatal("redirect was followed")
 	}
 }
