@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -129,14 +130,21 @@ func toolNames(t *testing.T, cs *mcp.ClientSession) string {
 	return strings.Join(names, ",")
 }
 
+// paths encodes files given by local path: {"field": {"path": "..."}}.
+type paths map[string]string
+
+func (p paths) MarshalJSON() ([]byte, error) {
+	m := map[string]map[string]string{}
+	for k, v := range p {
+		m[k] = map[string]string{"path": v}
+	}
+	return json.Marshal(m)
+}
+
 func TestListTools(t *testing.T) {
 	cs, _ := setup(t, nil)
-	if got := toolNames(t, cs); got != "call" {
-		t.Fatalf("without TELEGRAM_UPLOAD_DIRS: tools = %s", got)
-	}
-	cs, _ = setup(t, map[string]string{"TELEGRAM_UPLOAD_DIRS": t.TempDir()})
 	if got := toolNames(t, cs); got != "call,upload" {
-		t.Fatalf("with TELEGRAM_UPLOAD_DIRS: tools = %s", got)
+		t.Fatalf("tools = %s", got)
 	}
 }
 
@@ -249,7 +257,7 @@ func TestUpload(t *testing.T) {
 	out, isErr := callTool(t, cs, "upload", map[string]any{
 		"method": "sendDocument",
 		"params": map[string]any{"chat_id": -100, "caption": "Report", "reply_markup": map[string]any{"inline_keyboard": []any{}}},
-		"files":  map[string]string{"document": report},
+		"files":  paths{"document": report},
 	})
 	if isErr {
 		t.Fatalf("upload failed: %s", out)
@@ -266,7 +274,7 @@ func TestUpload(t *testing.T) {
 		out, isErr := callTool(t, cs, "upload", map[string]any{
 			"method": "sendDocument",
 			"params": map[string]any{"chat_id": -100},
-			"files":  map[string]string{"document": p},
+			"files":  paths{"document": p},
 		})
 		if !isErr {
 			t.Fatalf("%s uploaded: %s", p, out)
@@ -285,7 +293,7 @@ func TestMediaGroupAttach(t *testing.T) {
 	out, isErr := callTool(t, cs, "upload", map[string]any{
 		"method": "sendMediaGroup",
 		"params": map[string]any{"chat_id": -100, "media": []any{map[string]any{"type": "photo", "media": "attach://one"}}},
-		"files":  map[string]string{"one": a},
+		"files":  paths{"one": a},
 	})
 	if isErr {
 		t.Fatal(out)
@@ -380,18 +388,18 @@ func TestUploadPolicy(t *testing.T) {
 		"TELEGRAM_ALLOWED_CHATS": "-100",
 		"TELEGRAM_MAX_UPLOAD_MB": "1",
 	})
-	many := map[string]string{}
+	many := paths{}
 	for i := 0; i < 11; i++ {
 		many[string(rune('a'+i))] = small
 	}
 	cases := []map[string]any{
-		{"method": "sendDocument", "params": map[string]any{"caption": "no chat"}, "files": map[string]string{"document": small}},
-		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{"chat_id": small}},
-		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{"doc ument": small}},
-		{"method": "sendDocument", "params": map[string]any{"chat_id": -100, "Document": "x"}, "files": map[string]string{"document": small}},
-		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{"document": big}},
+		{"method": "sendDocument", "params": map[string]any{"caption": "no chat"}, "files": paths{"document": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": paths{"chat_id": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": paths{"doc ument": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100, "Document": "x"}, "files": paths{"document": small}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": paths{"document": big}},
 		{"method": "sendMediaGroup", "params": map[string]any{"chat_id": -100}, "files": many},
-		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": map[string]string{}},
+		{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": paths{}},
 	}
 	for _, c := range cases {
 		if out, isErr := callTool(t, cs, "upload", c); !isErr {
@@ -401,7 +409,7 @@ func TestUploadPolicy(t *testing.T) {
 	if out, isErr := callTool(t, cs, "upload", map[string]any{
 		"method": "sendDocument",
 		"params": map[string]any{"chat_id": "-100", "caption": nil},
-		"files":  map[string]string{"document": small},
+		"files":  paths{"document": small},
 	}); isErr {
 		t.Fatalf("valid upload refused: %s", out)
 	}
@@ -468,5 +476,201 @@ func TestNoRedirect(t *testing.T) {
 	}
 	if hits != 0 {
 		t.Fatal("redirect was followed")
+	}
+}
+
+func TestUploadInline(t *testing.T) {
+	cs, fake := setup(t, nil) // no allowlists: inline works, paths don't
+	out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendMediaGroup",
+		"params": map[string]any{"chat_id": -100, "media": []any{
+			map[string]any{"type": "document", "media": "attach://a"},
+			map[string]any{"type": "document", "media": "attach://b"},
+		}},
+		"files": map[string]any{
+			"a": map[string]any{"text": "# Report\n", "filename": "report.md"},
+			"b": map[string]any{"base64": "AAEC/w==", "filename": "blob.bin"},
+		},
+	})
+	if isErr {
+		t.Fatal(out)
+	}
+	req := fake.requests[0]
+	if req.Files["a"] != "report.md:# Report\n" || req.Files["b"] != "blob.bin:\x00\x01\x02\xff" {
+		t.Fatalf("files = %q", req.Files)
+	}
+
+	tmp := filepath.Join(t.TempDir(), "x.txt")
+	os.WriteFile(tmp, []byte("x"), 0o600)
+	bad := []map[string]any{
+		{"document": map[string]any{"path": tmp}},                                    // no allowlist: paths off
+		{"document": map[string]any{"text": "x"}},                                    // no filename
+		{"document": map[string]any{"text": "x", "base64": "eA==", "filename": "x"}}, // two sources
+		{"document": map[string]any{"filename": "x"}},                                // no source
+		{"document": map[string]any{"base64": "not base64!", "filename": "x"}},
+		{"document": map[string]any{"text": "x", "filename": "../x"}},
+		{"document": map[string]any{"text": "x", "filename": "a\nb"}},
+	}
+	for _, files := range bad {
+		if out, isErr := callTool(t, cs, "upload", map[string]any{"method": "sendDocument", "params": map[string]any{"chat_id": -100}, "files": files}); !isErr {
+			t.Fatalf("%v allowed: %s", files, out)
+		}
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("requests = %d", len(fake.requests))
+	}
+}
+
+func TestUploadInlineSizeLimit(t *testing.T) {
+	cs, fake := setup(t, map[string]string{"TELEGRAM_MAX_UPLOAD_MB": "1"})
+	big := strings.Repeat("x", 1<<20+1)
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"text": big, "filename": "big.txt"}},
+	}); !isErr {
+		t.Fatalf("over-limit upload allowed: %s", out)
+	}
+	if len(fake.requests) != 0 {
+		t.Fatal("request sent")
+	}
+}
+
+func TestUploadPathWithChatAllowlistOnly(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "anywhere.txt")
+	os.WriteFile(f, []byte("ok"), 0o600)
+	cs, fake := setup(t, map[string]string{"TELEGRAM_ALLOWED_CHATS": "-100"})
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"path": f, "filename": "renamed.txt"}},
+	}); isErr {
+		t.Fatal(out)
+	}
+	if fake.requests[0].Files["document"] != "renamed.txt:ok" {
+		t.Fatalf("files = %v", fake.requests[0].Files)
+	}
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"path": "relative.txt"}},
+	}); !isErr {
+		t.Fatalf("relative path allowed: %s", out)
+	}
+}
+
+func TestUploadSensitivePaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, d := range []string{".ssh", "Library/Application Support/Claude", "docs/.git", "docs"} {
+		os.MkdirAll(filepath.Join(home, d), 0o700)
+	}
+	files := map[string]string{
+		".ssh/id_ed25519": "KEY",
+		"Library/Application Support/Claude/claude_desktop_config.json": "TOKEN",
+		"docs/.git/config": "x",
+		"docs/.env":        "x",
+		".zshrc":           "x",
+		"docs/report.txt":  "ok",
+	}
+	for name, body := range files {
+		os.WriteFile(filepath.Join(home, name), []byte(body), 0o600)
+	}
+	os.Symlink(filepath.Join(home, ".ssh/id_ed25519"), filepath.Join(home, "docs/innocent.txt"))
+
+	cs, fake := setup(t, map[string]string{"TELEGRAM_ALLOWED_CHATS": "-100"})
+	for _, name := range []string{".ssh/id_ed25519", "Library/Application Support/Claude/claude_desktop_config.json", "docs/.git/config", "docs/.env", ".zshrc", "docs/innocent.txt"} {
+		if out, isErr := callTool(t, cs, "upload", map[string]any{
+			"method": "sendDocument",
+			"params": map[string]any{"chat_id": -100},
+			"files":  paths{"document": filepath.Join(home, name)},
+		}); !isErr {
+			t.Fatalf("%s uploaded: %s", name, out)
+		}
+	}
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  paths{"document": "~/docs/report.txt"},
+	}); isErr {
+		t.Fatalf("report refused: %s", out)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("requests = %d", len(fake.requests))
+	}
+}
+
+func TestUploadInlineEdgeCases(t *testing.T) {
+	cs, fake := setup(t, nil)
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"base64": "aGVs\nbG8=", "filename": "h.txt"}},
+	}); isErr {
+		t.Fatalf("wrapped base64 refused: %s", out)
+	}
+	if fake.requests[0].Files["document"] != "h.txt:hello" {
+		t.Fatalf("files = %v", fake.requests[0].Files)
+	}
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"text": "x", "filename": "report\u202efdp.exe"}},
+	}); !isErr {
+		t.Fatalf("bidi filename allowed: %s", out)
+	}
+}
+
+func TestLibraryMatchedByIdentity(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := filepath.Join(home, "Library", "Claude")
+	os.MkdirAll(cfg, 0o700)
+	os.WriteFile(filepath.Join(cfg, "config.json"), []byte("TOKEN"), 0o600)
+	// A second path to the same folder that EvalSymlinks keeps as is, like a
+	// macOS firmlink or a different-case path on a case-insensitive volume.
+	alias := filepath.Join(t.TempDir(), "alias")
+	os.MkdirAll(alias, 0o700)
+	if err := exec.Command("mount", "--bind", filepath.Join(home, "Library"), alias).Run(); err != nil {
+		t.Skip("bind mount not available:", err)
+	}
+	defer exec.Command("umount", alias).Run()
+	if got := sensitivePath(filepath.Join(alias, "Claude", "config.json")); got != "~/Library" {
+		t.Fatalf("sensitivePath via alias = %q", got)
+	}
+}
+
+func TestUploadRefusesSwappedFile(t *testing.T) {
+	dir := t.TempDir()
+	checked := filepath.Join(dir, "checked.txt")
+	other := filepath.Join(dir, "other.txt")
+	os.WriteFile(checked, []byte("a"), 0o600)
+	os.WriteFile(other, []byte("b"), 0o600)
+	info, _ := os.Stat(checked)
+	c, err := NewClient("http://127.0.0.1:1", testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []UploadPart{
+		{Field: "document", Filename: "x", Path: other, Info: info}, // path now points elsewhere
+		{Field: "document", Filename: "x", Path: checked},           // never checked
+	} {
+		_, err := c.Upload(context.Background(), "sendDocument", nil, []UploadPart{part}, 1<<20)
+		if err == nil || !strings.Contains(err.Error(), "changed since it was checked") {
+			t.Fatalf("%+v: err = %v", part, err)
+		}
+	}
+}
+
+func TestInvisibleFilenameChars(t *testing.T) {
+	for _, name := range []string{"invoice\u061cfdp.exe", "a\u0085b", "a\u200bb", "a\u2028b", "a\u2067b", "a\u202eb"} {
+		if _, _, err := withFilename(UploadPart{Filename: name}, 1); err == nil {
+			t.Fatalf("%q accepted", name)
+		}
+	}
+	for _, name := range []string{"report.md", "отчёт 2026-12-16.pdf", "日本.txt"} {
+		if _, _, err := withFilename(UploadPart{Filename: name}, 1); err != nil {
+			t.Fatalf("%q refused: %v", name, err)
+		}
 	}
 }

@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -105,11 +104,20 @@ func (c *Client) Call(ctx context.Context, method string, params map[string]any)
 	return c.do(ctx, method, "application/json", bytes.NewReader(body))
 }
 
-// Upload invokes a method as multipart/form-data. files maps a form field
-// (e.g. "photo", "document", or an attach:// name) to a local file path that
-// the caller has already checked. Non-string params are JSON-encoded, as the
-// Bot API expects; null params are left out. Files are streamed, not buffered.
-func (c *Client) Upload(ctx context.Context, method string, params map[string]any, files map[string]string, maxBytes int64) (json.RawMessage, error) {
+// UploadPart is one file in a multipart call: either a local file at Path
+// (already checked by the caller) or inline Data.
+type UploadPart struct {
+	Field    string // form field: photo, document, ... or an attach:// name
+	Filename string
+	Path     string
+	Info     os.FileInfo // what Path was when it was checked
+	Data     []byte
+}
+
+// Upload invokes a method as multipart/form-data. Non-string params are
+// JSON-encoded, as the Bot API expects; null params are left out. Local files
+// are streamed, not buffered, and never past maxBytes.
+func (c *Client) Upload(ctx context.Context, method string, params map[string]any, parts []UploadPart, maxBytes int64) (json.RawMessage, error) {
 	fields := make(map[string]string, len(params))
 	for k, v := range params {
 		switch v := v.(type) {
@@ -126,28 +134,36 @@ func (c *Client) Upload(ctx context.Context, method string, params map[string]an
 		}
 	}
 
-	// Open everything up front so errors surface before any bytes are sent,
+	// Open local files up front so errors surface before any bytes are sent,
 	// and re-check what was opened: the path may have changed since it was
 	// resolved.
-	opened := map[string]*os.File{}
+	readers := make([]io.Reader, len(parts))
+	var opened []*os.File
 	defer func() {
 		for _, f := range opened {
 			f.Close()
 		}
 	}()
-	for field, path := range files {
-		f, err := os.Open(path)
+	for i, part := range parts {
+		if part.Path == "" {
+			readers[i] = bytes.NewReader(part.Data)
+			continue
+		}
+		f, err := os.Open(part.Path)
 		if err != nil {
 			return nil, err
 		}
-		opened[field] = f
+		opened = append(opened, f)
 		st, err := f.Stat()
 		if err != nil {
 			return nil, err
 		}
-		if !st.Mode().IsRegular() || st.Size() > maxBytes {
-			return nil, fmt.Errorf("%s changed since it was checked", path)
+		// The opened file must be the one that was checked: a directory on the
+		// path could have been swapped for a symlink in between.
+		if !st.Mode().IsRegular() || st.Size() > maxBytes || part.Info == nil || !os.SameFile(st, part.Info) {
+			return nil, fmt.Errorf("%s changed since it was checked", part.Path)
 		}
+		readers[i] = io.LimitReader(f, maxBytes) // never more than allowed, even if the file grows
 	}
 
 	pr, pw := io.Pipe()
@@ -159,14 +175,13 @@ func (c *Client) Upload(ctx context.Context, method string, params map[string]an
 					return err
 				}
 			}
-			for field, f := range opened {
-				part, err := w.CreateFormFile(field, filepath.Base(files[field]))
+			for i, part := range parts {
+				fw, err := w.CreateFormFile(part.Field, part.Filename)
 				if err != nil {
 					return err
 				}
-				// Never send more than was allowed, even if the file grows.
-				if _, err := io.Copy(part, io.LimitReader(f, maxBytes)); err != nil {
-					return fmt.Errorf("read %s: %w", files[field], err)
+				if _, err := io.Copy(fw, readers[i]); err != nil {
+					return fmt.Errorf("read %s: %w", part.Filename, err)
 				}
 			}
 			return w.Close()
