@@ -110,6 +110,7 @@ type UploadPart struct {
 	Field    string // form field: photo, document, ... or an attach:// name
 	Filename string
 	Path     string
+	Info     os.FileInfo // what Path was when it was checked
 	Data     []byte
 }
 
@@ -157,7 +158,9 @@ func (c *Client) Upload(ctx context.Context, method string, params map[string]an
 		if err != nil {
 			return nil, err
 		}
-		if !st.Mode().IsRegular() || st.Size() > maxBytes {
+		// The opened file must be the one that was checked: a directory on the
+		// path could have been swapped for a symlink in between.
+		if !st.Mode().IsRegular() || st.Size() > maxBytes || part.Info == nil || !os.SameFile(st, part.Info) {
 			return nil, fmt.Errorf("%s changed since it was checked", part.Path)
 		}
 		readers[i] = io.LimitReader(f, maxBytes) // never more than allowed, even if the file grows

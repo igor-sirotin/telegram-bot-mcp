@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -617,5 +618,59 @@ func TestUploadInlineEdgeCases(t *testing.T) {
 		"files":  map[string]any{"document": map[string]any{"text": "x", "filename": "report\u202efdp.exe"}},
 	}); !isErr {
 		t.Fatalf("bidi filename allowed: %s", out)
+	}
+}
+
+func TestLibraryMatchedByIdentity(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cfg := filepath.Join(home, "Library", "Claude")
+	os.MkdirAll(cfg, 0o700)
+	os.WriteFile(filepath.Join(cfg, "config.json"), []byte("TOKEN"), 0o600)
+	// A second path to the same folder that EvalSymlinks keeps as is, like a
+	// macOS firmlink or a different-case path on a case-insensitive volume.
+	alias := filepath.Join(t.TempDir(), "alias")
+	os.MkdirAll(alias, 0o700)
+	if err := exec.Command("mount", "--bind", filepath.Join(home, "Library"), alias).Run(); err != nil {
+		t.Skip("bind mount not available:", err)
+	}
+	defer exec.Command("umount", alias).Run()
+	if got := sensitivePath(filepath.Join(alias, "Claude", "config.json")); got != "~/Library" {
+		t.Fatalf("sensitivePath via alias = %q", got)
+	}
+}
+
+func TestUploadRefusesSwappedFile(t *testing.T) {
+	dir := t.TempDir()
+	checked := filepath.Join(dir, "checked.txt")
+	other := filepath.Join(dir, "other.txt")
+	os.WriteFile(checked, []byte("a"), 0o600)
+	os.WriteFile(other, []byte("b"), 0o600)
+	info, _ := os.Stat(checked)
+	c, err := NewClient("http://127.0.0.1:1", testToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []UploadPart{
+		{Field: "document", Filename: "x", Path: other, Info: info}, // path now points elsewhere
+		{Field: "document", Filename: "x", Path: checked},           // never checked
+	} {
+		_, err := c.Upload(context.Background(), "sendDocument", nil, []UploadPart{part}, 1<<20)
+		if err == nil || !strings.Contains(err.Error(), "changed since it was checked") {
+			t.Fatalf("%+v: err = %v", part, err)
+		}
+	}
+}
+
+func TestInvisibleFilenameChars(t *testing.T) {
+	for _, name := range []string{"invoice\u061cfdp.exe", "a\u0085b", "a\u200bb", "a\u2028b", "a\u2067b", "a\u202eb"} {
+		if _, _, err := withFilename(UploadPart{Filename: name}, 1); err == nil {
+			t.Fatalf("%q accepted", name)
+		}
+	}
+	for _, name := range []string{"report.md", "отчёт 2026-12-16.pdf", "日本.txt"} {
+		if _, _, err := withFilename(UploadPart{Filename: name}, 1); err != nil {
+			t.Fatalf("%q refused: %v", name, err)
+		}
 	}
 }

@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -161,15 +161,12 @@ func (p *Policy) preparePart(field string, f UploadFile) (UploadPart, int64, err
 	part := UploadPart{Field: field}
 	switch {
 	case f.Path != "":
-		real, err := p.ResolveUpload(f.Path)
-		if err != nil {
-			return UploadPart{}, 0, err
-		}
-		st, err := os.Stat(real)
+		real, st, err := p.ResolveUpload(f.Path)
 		if err != nil {
 			return UploadPart{}, 0, err
 		}
 		part.Path = real
+		part.Info = st
 		part.Filename = filepath.Base(real)
 		if f.Filename != "" {
 			part.Filename = f.Filename
@@ -201,15 +198,19 @@ func (p *Policy) preparePart(field string, f UploadFile) (UploadPart, int64, err
 	return withFilename(part, int64(len(part.Data)))
 }
 
+// invisible reports control, format (bidi marks, zero-width) and line or
+// paragraph separator characters.
+func invisible(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp, unicode.Bidi_Control)
+}
+
 // withFilename validates the name Telegram shows: a plain file name, no
 // directories, control characters or bidi overrides (which can disguise an
 // extension, e.g. "report\u202Efdp.exe").
 func withFilename(part UploadPart, size int64) (UploadPart, int64, error) {
 	name := part.Filename
 	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\\") ||
-		strings.IndexFunc(name, func(r rune) bool {
-			return r < 0x20 || r == 0x7f || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f
-		}) >= 0 {
+		strings.IndexFunc(name, invisible) >= 0 {
 		return UploadPart{}, 0, fmt.Errorf("invalid filename %q", name)
 	}
 	return part, size, nil

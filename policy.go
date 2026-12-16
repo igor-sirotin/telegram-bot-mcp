@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -269,43 +270,67 @@ func sensitivePath(real string) string {
 			return "hidden file or folder"
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		if h, err := filepath.EvalSymlinks(home); err == nil {
-			home = h
-		}
-		lib := filepath.Join(home, "Library")
-		if real == lib || strings.HasPrefix(real, lib+string(filepath.Separator)) {
-			return "~/Library"
+	// Compare by identity, not by string: macOS file systems ignore case
+	// (~/library) and firmlinks (/System/Volumes/Data/Users/...) give the same
+	// folder another path that EvalSymlinks keeps.
+	var libs []os.FileInfo
+	for _, home := range homeDirs() {
+		if st, err := os.Stat(filepath.Join(home, "Library")); err == nil && st.IsDir() {
+			libs = append(libs, st)
 		}
 	}
-	return ""
+	for dir := real; ; dir = filepath.Dir(dir) {
+		if st, err := os.Stat(dir); err == nil {
+			for _, lib := range libs {
+				if os.SameFile(st, lib) {
+					return "~/Library"
+				}
+			}
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return ""
+		}
+	}
+}
+
+// homeDirs returns $HOME and the account's home from the user database, which
+// differ if the server was started with another HOME.
+func homeDirs() []string {
+	var dirs []string
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		dirs = append(dirs, h)
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" && (len(dirs) == 0 || u.HomeDir != dirs[0]) {
+		dirs = append(dirs, u.HomeDir)
+	}
+	return dirs
 }
 
 // ResolveUpload returns the real path of a file allowed for upload.
-func (p *Policy) ResolveUpload(path string) (string, error) {
+func (p *Policy) ResolveUpload(path string) (string, os.FileInfo, error) {
 	if !p.PathUploads() {
-		return "", errors.New("uploads by path need TELEGRAM_ALLOWED_CHATS or TELEGRAM_UPLOAD_DIRS; pass the content inline instead")
+		return "", nil, errors.New("uploads by path need TELEGRAM_ALLOWED_CHATS or TELEGRAM_UPLOAD_DIRS; pass the content inline instead")
 	}
 	if path == "" {
-		return "", errors.New("empty file path")
+		return "", nil, errors.New("empty file path")
 	}
 	if !filepath.IsAbs(expandHome(path)) {
-		return "", fmt.Errorf("%s: use an absolute path", path)
+		return "", nil, fmt.Errorf("%s: use an absolute path", path)
 	}
 	abs, err := filepath.Abs(expandHome(path))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if pseudoFS(real) {
-		return "", fmt.Errorf("%s is not allowed", path)
+		return "", nil, fmt.Errorf("%s is not allowed", path)
 	}
 	if len(p.UploadDirs) == 0 {
 		if reason := sensitivePath(real); reason != "" {
-			return "", fmt.Errorf("%s is not allowed (%s); set TELEGRAM_UPLOAD_DIRS to allow specific folders", path, reason)
+			return "", nil, fmt.Errorf("%s is not allowed (%s); set TELEGRAM_UPLOAD_DIRS to allow specific folders", path, reason)
 		}
 	}
 	inside := len(p.UploadDirs) == 0
@@ -316,17 +341,17 @@ func (p *Policy) ResolveUpload(path string) (string, error) {
 		}
 	}
 	if !inside {
-		return "", fmt.Errorf("%s is outside TELEGRAM_UPLOAD_DIRS", path)
+		return "", nil, fmt.Errorf("%s is outside TELEGRAM_UPLOAD_DIRS", path)
 	}
 	st, err := os.Stat(real)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("%s is not a regular file", path)
+		return "", nil, fmt.Errorf("%s is not a regular file", path)
 	}
 	if st.Size() > p.MaxUploadBytes {
-		return "", fmt.Errorf("%s is %d bytes, over the %d byte limit", path, st.Size(), p.MaxUploadBytes)
+		return "", nil, fmt.Errorf("%s is %d bytes, over the %d byte limit", path, st.Size(), p.MaxUploadBytes)
 	}
-	return real, nil
+	return real, st, nil
 }
