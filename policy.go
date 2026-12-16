@@ -258,6 +258,29 @@ func (p *Policy) PathUploads() bool {
 	return len(p.UploadDirs) > 0 || p.Chats != nil
 }
 
+// sensitivePath reports why a path must not be uploaded when no
+// TELEGRAM_UPLOAD_DIRS were configured: hidden files and folders hold keys and
+// credentials (.ssh, .aws, .config/gh, .env, .git/config, .netrc), and
+// ~/Library holds the Keychains and Claude Desktop's own config, which
+// contains this server's token.
+func sensitivePath(real string) string {
+	for _, c := range strings.Split(filepath.ToSlash(real), "/") {
+		if strings.HasPrefix(c, ".") && c != "." && c != ".." {
+			return "hidden file or folder"
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if h, err := filepath.EvalSymlinks(home); err == nil {
+			home = h
+		}
+		lib := filepath.Join(home, "Library")
+		if real == lib || strings.HasPrefix(real, lib+string(filepath.Separator)) {
+			return "~/Library"
+		}
+	}
+	return ""
+}
+
 // ResolveUpload returns the real path of a file allowed for upload.
 func (p *Policy) ResolveUpload(path string) (string, error) {
 	if !p.PathUploads() {
@@ -279,6 +302,11 @@ func (p *Policy) ResolveUpload(path string) (string, error) {
 	}
 	if pseudoFS(real) {
 		return "", fmt.Errorf("%s is not allowed", path)
+	}
+	if len(p.UploadDirs) == 0 {
+		if reason := sensitivePath(real); reason != "" {
+			return "", fmt.Errorf("%s is not allowed (%s); set TELEGRAM_UPLOAD_DIRS to allow specific folders", path, reason)
+		}
 	}
 	inside := len(p.UploadDirs) == 0
 	for _, d := range p.UploadDirs {

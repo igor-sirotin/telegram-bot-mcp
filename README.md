@@ -65,7 +65,8 @@ use the absolute path to `go`; pin a version):
 }
 ```
 
-Restart Claude Desktop afterwards. Don't pass the token as an argument: arguments are visible to every process in `ps`.
+Pin a tag or commit rather than `@main`: a branch is re-resolved on every start, so the server would update itself
+(and need the network) each time Claude Desktop launches. Restart Claude Desktop afterwards. Don't pass the token as an argument: arguments are visible to every process in `ps`.
 
 ### Claude Code
 
@@ -97,8 +98,9 @@ With `TELEGRAM_ALLOWED_CHATS` set:
 - `chat_id` and `user_id` must be in the list. The server sends the canonical value it checked (`"-0100"` becomes `-100`,
   `@Channel` becomes `@channel`), and refuses keys like `Chat_ID`.
 - `upload` requires a `chat_id`.
-- `upload` may read local files by absolute path (anywhere, or only under `TELEGRAM_UPLOAD_DIRS` if set). With neither
-  setting, uploads by path are off and only inline `text`/`base64` content works.
+- `upload` may read local files by absolute path: anywhere except hidden files and folders (`.ssh`, `.aws`, `.env`,
+  `.git`, ...) and `~/Library` (Keychains, and Claude Desktop's config with this server's token), or only under
+  `TELEGRAM_UPLOAD_DIRS` if set. With neither setting, uploads by path are off and only inline `text`/`base64` content works.
 - Calls with `inline_message_id`, and `answerInlineQuery`, `answerWebAppQuery`, `savePreparedInlineMessage` are refused:
   their destination isn't a chat id, so the list can't cover them.
 - Methods with no target at all (`getMe`, `setMyCommands`, `answerCallbackQuery`, ...) still work.
@@ -115,7 +117,7 @@ since admin methods (`deleteMessage`, `banChatMember`, `createChatInviteLink`, .
   webhook URL isn't exposed either.
 - Only HTTPS to the API (plain HTTP only to a loopback Bot API server); redirects are not followed.
 - Uploads by path need a chat allowlist or `TELEGRAM_UPLOAD_DIRS`, take absolute paths only, resolve symlinks before
-  checking, read only regular files, re-check the opened file, never send more than the size limit, and never read
+  checking, refuse hidden paths and `~/Library` unless folders are configured, read only regular files, re-check the opened file, never send more than the size limit, and never read
   `/proc`, `/sys` or `/dev` (`/proc/self/environ` would hold an env token). Inline content touches no files at all.
 - No telemetry, no other network calls. Dependencies: the official [MCP Go SDK](https://github.com/modelcontextprotocol/go-sdk)
   and the standard library. CI runs `go mod verify` and `govulncheck`; workflow actions are pinned to commit SHAs.

@@ -181,7 +181,14 @@ func (p *Policy) preparePart(field string, f UploadFile) (UploadPart, int64, err
 		if int64(base64.StdEncoding.DecodedLen(len(f.Base64))) > p.MaxUploadBytes+3 {
 			return UploadPart{}, 0, fmt.Errorf("base64 content is over the %d byte limit", p.MaxUploadBytes)
 		}
-		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(f.Base64))
+		// Tolerate line-wrapped base64.
+		clean := strings.Map(func(r rune) rune {
+			if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
+				return -1
+			}
+			return r
+		}, f.Base64)
+		data, err := base64.StdEncoding.DecodeString(clean)
 		if err != nil {
 			return UploadPart{}, 0, fmt.Errorf("invalid base64: %w", err)
 		}
@@ -195,11 +202,14 @@ func (p *Policy) preparePart(field string, f UploadFile) (UploadPart, int64, err
 }
 
 // withFilename validates the name Telegram shows: a plain file name, no
-// directories or control characters.
+// directories, control characters or bidi overrides (which can disguise an
+// extension, e.g. "report\u202Efdp.exe").
 func withFilename(part UploadPart, size int64) (UploadPart, int64, error) {
 	name := part.Filename
 	if name == "" || name == "." || name == ".." || len(name) > 255 || strings.ContainsAny(name, "/\\") ||
-		strings.IndexFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		strings.IndexFunc(name, func(r rune) bool {
+			return r < 0x20 || r == 0x7f || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) || r == 0x200e || r == 0x200f
+		}) >= 0 {
 		return UploadPart{}, 0, fmt.Errorf("invalid filename %q", name)
 	}
 	return part, size, nil

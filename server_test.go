@@ -557,3 +557,65 @@ func TestUploadPathWithChatAllowlistOnly(t *testing.T) {
 		t.Fatalf("relative path allowed: %s", out)
 	}
 }
+
+func TestUploadSensitivePaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, d := range []string{".ssh", "Library/Application Support/Claude", "docs/.git", "docs"} {
+		os.MkdirAll(filepath.Join(home, d), 0o700)
+	}
+	files := map[string]string{
+		".ssh/id_ed25519": "KEY",
+		"Library/Application Support/Claude/claude_desktop_config.json": "TOKEN",
+		"docs/.git/config": "x",
+		"docs/.env":        "x",
+		".zshrc":           "x",
+		"docs/report.txt":  "ok",
+	}
+	for name, body := range files {
+		os.WriteFile(filepath.Join(home, name), []byte(body), 0o600)
+	}
+	os.Symlink(filepath.Join(home, ".ssh/id_ed25519"), filepath.Join(home, "docs/innocent.txt"))
+
+	cs, fake := setup(t, map[string]string{"TELEGRAM_ALLOWED_CHATS": "-100"})
+	for _, name := range []string{".ssh/id_ed25519", "Library/Application Support/Claude/claude_desktop_config.json", "docs/.git/config", "docs/.env", ".zshrc", "docs/innocent.txt"} {
+		if out, isErr := callTool(t, cs, "upload", map[string]any{
+			"method": "sendDocument",
+			"params": map[string]any{"chat_id": -100},
+			"files":  paths{"document": filepath.Join(home, name)},
+		}); !isErr {
+			t.Fatalf("%s uploaded: %s", name, out)
+		}
+	}
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  paths{"document": "~/docs/report.txt"},
+	}); isErr {
+		t.Fatalf("report refused: %s", out)
+	}
+	if len(fake.requests) != 1 {
+		t.Fatalf("requests = %d", len(fake.requests))
+	}
+}
+
+func TestUploadInlineEdgeCases(t *testing.T) {
+	cs, fake := setup(t, nil)
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"base64": "aGVs\nbG8=", "filename": "h.txt"}},
+	}); isErr {
+		t.Fatalf("wrapped base64 refused: %s", out)
+	}
+	if fake.requests[0].Files["document"] != "h.txt:hello" {
+		t.Fatalf("files = %v", fake.requests[0].Files)
+	}
+	if out, isErr := callTool(t, cs, "upload", map[string]any{
+		"method": "sendDocument",
+		"params": map[string]any{"chat_id": -100},
+		"files":  map[string]any{"document": map[string]any{"text": "x", "filename": "report\u202efdp.exe"}},
+	}); !isErr {
+		t.Fatalf("bidi filename allowed: %s", out)
+	}
+}
