@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -101,7 +100,9 @@ func runHTTP(addr string, client *Client, policy *Policy) error {
 	}
 	policy.NoPaths = true
 	policy.NoFetch = true
-	if owner := ownerChat(policy); owner != nil {
+	if owner, err := alertChat(policy); err != nil {
+		return err
+	} else if owner != nil {
 		cfg.Notify = func(text string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -109,6 +110,8 @@ func runHTTP(addr string, client *Client, policy *Policy) error {
 				log.Printf("notify: %v", err)
 			}
 		}
+	} else {
+		log.Print("warning: no alert chat; set TELEGRAM_MCP_ALERT_CHAT to be told about new connections")
 	}
 	if v, ok := os.LookupEnv("TELEGRAM_MAX_UPLOAD_MB"); !ok || strings.TrimSpace(v) == "" {
 		policy.MaxUploadBytes = defaultRemoteUploadBytes
@@ -118,26 +121,36 @@ func runHTTP(addr string, client *Client, policy *Policy) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Printf("%s serving %s/mcp on %s", version, cfg.BaseURL, addr)
-	return RunHTTP(ctx, addr, NewHTTPHandler(NewServer(client, policy), cfg, maxBody))
+	h, err := NewHTTPHandler(NewServer(client, policy), cfg, maxBody)
+	if err != nil {
+		return err
+	}
+	return RunHTTP(ctx, addr, h)
 }
 
-// ownerChat is the first numeric chat in the allowlist, where grant and
-// replay alerts go.
-func ownerChat(p *Policy) any {
-	ids := make([]string, 0, len(p.Chats))
-	for c := range p.Chats {
-		ids = append(ids, c)
-	}
-	sort.Strings(ids)
-	for _, c := range ids {
-		if n, err := strconv.ParseInt(c, 10, 64); err == nil {
-			return n
+// alertChat is where grant and replay alerts go: TELEGRAM_MCP_ALERT_CHAT
+// (which must be allowed), or the only allowed chat.
+func alertChat(p *Policy) (any, error) {
+	id := strings.TrimSpace(os.Getenv("TELEGRAM_MCP_ALERT_CHAT"))
+	if id == "" {
+		if len(p.Chats) != 1 {
+			return nil, nil
+		}
+		for c := range p.Chats {
+			id = c
 		}
 	}
-	if len(ids) > 0 {
-		return ids[0]
+	c, err := canonicalTarget(id)
+	if err != nil {
+		return nil, fmt.Errorf("TELEGRAM_MCP_ALERT_CHAT: %w", err)
 	}
-	return nil
+	if !p.Chats[c] {
+		return nil, errors.New("TELEGRAM_MCP_ALERT_CHAT must be in TELEGRAM_ALLOWED_CHATS")
+	}
+	if n, err := strconv.ParseInt(c, 10, 64); err == nil {
+		return n, nil
+	}
+	return c, nil
 }
 
 // loadToken reads TELEGRAM_BOT_TOKEN, or on macOS falls back to the login

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"os"
 	"os/user"
@@ -249,15 +251,26 @@ var fileKeys = map[string]bool{
 }
 
 var (
-	fetchURL     = regexp.MustCompile(`(?i)^\s*https?:`)
-	richFetchURL = regexp.MustCompile(`(?i)(\bsrc\s*=\s*["']?\s*https?:)|(!\[[^\]]*\]\(\s*<?\s*https?:)`)
+	// Under NoFetch a file param may only name a file already on Telegram or
+	// an uploaded part; anything else could be a URL (with or without a
+	// scheme) that Telegram downloads.
+	fileIDOrAttach = regexp.MustCompile(`^(attach://[A-Za-z0-9_]{1,64}|[A-Za-z0-9_-]{20,255})$`)
+	// richSource finds attributes that load a resource; their values must be
+	// tg:// references to media passed in rich_message.media.
+	richSource   = regexp.MustCompile(`(?i)\b(src|srcset|poster|data|background|lowsrc|action|formaction)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
+	richFetchTag = regexp.MustCompile(`(?i)(url\s*\(|@import|<\s*(link|meta|base|iframe|frame|object|embed|source|track|script|style|svg|image|form|input)\b)`)
+	mdImage      = regexp.MustCompile(`!\[`)
+	mdTgImage    = regexp.MustCompile(`!\[[^\]\[\n]*\]\(\s*<?tg://`)
+	mdRefDef     = regexp.MustCompile(`(?m)^\s{0,3}\[[^\]\n]+\]:\s*\S`)
 )
 
-// linkPreviewMethods take link_preview_options.
-var linkPreviewMethods = map[string]bool{"sendmessage": true, "editmessagetext": true}
+// linkPreviewMethods get link_preview_options forced off under NoFetch.
+var linkPreviewMethods = map[string]bool{"sendmessage": true, "editmessagetext": true, "sendrichmessage": true}
 
-// CheckFetch enforces NoFetch: it refuses URLs in file params and external
-// images in rich messages, and disables link previews.
+// CheckFetch enforces NoFetch: nothing in params may make Telegram's servers
+// fetch a URL. File params must be file_ids or attach:// parts, rich messages
+// may only show media by tg:// reference, objects may not be smuggled in as
+// JSON strings, and link previews are off.
 func (p *Policy) CheckFetch(method string, params map[string]any) error {
 	if !p.NoFetch {
 		return nil
@@ -276,28 +289,76 @@ func checkNoFetch(v any, path string) error {
 	case map[string]any:
 		for k, x := range v {
 			kp := path + k
-			if s, ok := x.(string); ok {
-				lk := strings.ToLower(k)
-				if fileKeys[lk] && fetchURL.MatchString(s) {
-					return fmt.Errorf("%s: files by URL are refused on this server (Telegram would fetch the URL); use upload with the content inline", kp)
-				}
-				if (lk == "html" || lk == "markdown") && richFetchURL.MatchString(s) {
-					return fmt.Errorf("%s: external images are refused on this server; pass them in media and upload them inline", kp)
+			s, ok := x.(string)
+			if !ok {
+				if err := checkNoFetch(x, kp+"."); err != nil {
+					return err
 				}
 				continue
 			}
-			if err := checkNoFetch(x, kp+"."); err != nil {
-				return err
+			lk := strings.ToLower(k)
+			switch {
+			case fileKeys[lk]:
+				if !fileIDOrAttach.MatchString(s) {
+					return fmt.Errorf("%s: only a file_id or attach://name is accepted on this server (Telegram would fetch a URL); send the file inline with upload", kp)
+				}
+			case lk == "html":
+				if err := checkRichHTML(s); err != nil {
+					return fmt.Errorf("%s: %w", kp, err)
+				}
+			case lk == "markdown":
+				if err := checkRichMarkdown(s); err != nil {
+					return fmt.Errorf("%s: %w", kp, err)
+				}
+			default:
+				// The Bot API also takes any object or array param as a JSON
+				// string, which this check could not see into.
+				if t := strings.TrimSpace(s); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+					return fmt.Errorf("%s: pass objects and arrays as JSON values, not as strings", kp)
+				}
 			}
 		}
 	case []any:
 		for i, x := range v {
+			if s, ok := x.(string); ok {
+				if t := strings.TrimSpace(s); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+					return fmt.Errorf("%s%d: pass objects and arrays as JSON values, not as strings", path, i)
+				}
+				continue
+			}
 			if err := checkNoFetch(x, fmt.Sprintf("%s%d.", path, i)); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+const noExternal = "external resources are refused on this server; put images in rich_message.media and reference them as tg://photo?id=..."
+
+func checkRichHTML(s string) error {
+	u := html.UnescapeString(s)
+	if richFetchTag.MatchString(u) {
+		return errors.New(noExternal)
+	}
+	for _, m := range richSource.FindAllStringSubmatch(u, -1) {
+		val := strings.TrimSpace(strings.Trim(m[2], `"'`))
+		if !strings.HasPrefix(strings.ToLower(val), "tg://") {
+			return errors.New(noExternal)
+		}
+	}
+	return nil
+}
+
+func checkRichMarkdown(s string) error {
+	if mdRefDef.MatchString(s) {
+		return errors.New("reference-style link definitions are refused on this server; use inline links")
+	}
+	if len(mdImage.FindAllStringIndex(s, -1)) != len(mdTgImage.FindAllStringIndex(s, -1)) {
+		return errors.New(noExternal)
+	}
+	// Inline HTML is allowed in Markdown too.
+	return checkRichHTML(s)
 }
 
 // canonicalTarget normalises a chat or user id: integers in decimal without
@@ -339,7 +400,8 @@ func CheckFileField(field string, params map[string]any) error {
 	if !fieldName.MatchString(field) {
 		return fmt.Errorf("invalid file field %q", field)
 	}
-	for _, t := range []string{"chat_id", "user_id", "inline_message_id"} {
+	reserved := append(append([]string{"inline_message_id", "business_connection_id"}, targetKeys...), targetObjects...)
+	for _, t := range reserved {
 		if strings.EqualFold(field, t) {
 			return fmt.Errorf("file field %q is not allowed", field)
 		}

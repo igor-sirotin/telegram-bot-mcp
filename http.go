@@ -44,9 +44,10 @@ var claudeRedirects = []string{
 }
 
 const (
-	codeTTL    = 2 * time.Minute
-	accessTTL  = time.Hour
-	refreshTTL = 30 * 24 * time.Hour
+	codeTTL      = 2 * time.Minute
+	refreshGrace = 30 * time.Second
+	accessTTL    = time.Hour
+	refreshTTL   = 30 * 24 * time.Hour
 
 	// defaultRemoteUploadBytes is the upload limit in HTTP mode unless
 	// TELEGRAM_MAX_UPLOAD_MB says otherwise: files arrive base64 in the request.
@@ -78,7 +79,7 @@ func secretValue(name, v string, minLen int) error {
 	if len(v) < minLen {
 		return fmt.Errorf("%s must be at least %d characters", name, minLen)
 	}
-	if strings.HasPrefix(v, "#") || strings.HasPrefix(v, "$(") || strings.HasPrefix(v, "${") || strings.Contains(v, "openssl ") {
+	if strings.HasPrefix(v, "#") || strings.HasPrefix(v, "$(") || strings.HasPrefix(v, "${") || strings.HasPrefix(v, "<") || strings.Contains(v, "openssl ") {
 		return fmt.Errorf("%s looks like a comment or an unexpanded command, not a generated value", name)
 	}
 	if distinct(v) < 10 {
@@ -193,6 +194,7 @@ type authServer struct {
 
 	mu      sync.Mutex
 	used    map[string]time.Time // spent code and refresh nonces, until they expire
+	spentAt map[string]time.Time // when each nonce was spent in this process (refresh retry grace)
 	revoked map[string]time.Time // grants (token families) revoked after a replay
 
 	logins *limiter      // failed password attempts, per client address
@@ -207,6 +209,7 @@ func newAuthServer(cfg *HTTPConfig) *authServer {
 		keys:    map[string][]byte{},
 		now:     time.Now,
 		used:    map[string]time.Time{},
+		spentAt: map[string]time.Time{},
 		revoked: map[string]time.Time{},
 		logins:  newLimiter(5, 3*time.Minute),
 		regs:    newBucket(600, 100*time.Millisecond),
@@ -262,6 +265,12 @@ func (a *authServer) saveStateLocked() {
 	if a.cfg.StateFile == "" {
 		return
 	}
+	if err := writeFileSync(a.cfg.StateFile, a.snapshotLocked()); err != nil {
+		log.Printf("state: %v", err)
+	}
+}
+
+func (a *authServer) snapshotLocked() state {
 	s := state{Used: map[string]int64{}, Revoked: map[string]int64{}}
 	for n, t := range a.used {
 		s.Used[n] = t.Unix()
@@ -269,21 +278,39 @@ func (a *authServer) saveStateLocked() {
 	for f, t := range a.revoked {
 		s.Revoked[f] = t.Unix()
 	}
-	b, _ := json.Marshal(s)
-	tmp := a.cfg.StateFile + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		log.Printf("state: %v", err)
-		return
+	return s
+}
+
+// writeFileSync replaces path atomically with v as JSON, synced to disk.
+func writeFileSync(path string, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
 	}
-	if err := os.Rename(tmp, a.cfg.StateFile); err != nil {
-		log.Printf("state: %v", err)
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
 	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func (a *authServer) pruneLocked(now time.Time) {
 	for n, t := range a.used {
 		if now.After(t) {
 			delete(a.used, n)
+			delete(a.spentAt, n)
 		}
 	}
 	for f, t := range a.revoked {
@@ -355,15 +382,24 @@ func (a *authServer) verify(kind, tok string) (*claims, error) {
 
 // spend marks a single-use nonce as used; false if it was used before.
 func (a *authServer) spend(nonce string, exp int64) bool {
+	ok, _ := a.spendAt(nonce, exp)
+	return ok
+}
+
+// spendAt is spend that also says when an already spent nonce was spent
+// (zero if not in this process).
+func (a *authServer) spendAt(nonce string, exp int64) (bool, time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.pruneLocked(a.now())
+	now := a.now()
+	a.pruneLocked(now)
 	if _, ok := a.used[nonce]; ok {
-		return false
+		return false, a.spentAt[nonce]
 	}
 	a.used[nonce] = time.Unix(exp, 0)
+	a.spentAt[nonce] = now
 	a.saveStateLocked()
-	return true
+	return true, time.Time{}
 }
 
 func nonce() string {
@@ -447,6 +483,7 @@ type limiter struct {
 	size    int
 	per     time.Duration
 	buckets map[string]*bucket
+	swept   time.Time
 }
 
 func newLimiter(size int, per time.Duration) *limiter {
@@ -456,7 +493,8 @@ func newLimiter(size int, per time.Duration) *limiter {
 func (l *limiter) get(key string, now time.Time) *bucket {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if len(l.buckets) > 10000 { // forget keys whose bucket has refilled
+	if len(l.buckets) > 10000 && now.Sub(l.swept) > time.Minute { // forget keys whose bucket has refilled
+		l.swept = now
 		for k, b := range l.buckets {
 			b.mu.Lock()
 			b.refill(now)
@@ -511,16 +549,26 @@ func limitKey(ip net.IP) string {
 }
 
 // NewHTTPHandler serves the MCP endpoint and the OAuth endpoints Claude uses.
-func NewHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) http.Handler {
-	h, _ := newHTTPHandler(server, cfg, maxBody)
-	return h
+// It fails if the state file can't be read or written: replay protection
+// must not silently fall back to memory.
+func NewHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) (http.Handler, error) {
+	h, a := newHTTPHandler(server, cfg, maxBody)
+	if err := a.loadState(); err != nil {
+		return nil, fmt.Errorf("TELEGRAM_MCP_STATE_FILE: %w", err)
+	}
+	if cfg.StateFile != "" {
+		a.mu.Lock()
+		err := writeFileSync(cfg.StateFile, a.snapshotLocked())
+		a.mu.Unlock()
+		if err != nil {
+			return nil, fmt.Errorf("TELEGRAM_MCP_STATE_FILE is not writable: %w", err)
+		}
+	}
+	return h, nil
 }
 
 func newHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) (http.Handler, *authServer) {
 	a := newAuthServer(cfg)
-	if err := a.loadState(); err != nil {
-		log.Printf("state: %v (starting without it)", err)
-	}
 	prmURL := cfg.BaseURL + "/.well-known/oauth-protected-resource/mcp"
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
@@ -730,7 +778,7 @@ input{font:inherit;width:100%;box-sizing:border-box;padding:.5rem;margin:.5rem 0
 func securityHeaders(w http.ResponseWriter) {
 	h := w.Header()
 	h.Set("Cache-Control", "no-store")
-	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Referrer-Policy", "same-origin")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; "+
@@ -799,15 +847,16 @@ func (a *authServer) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Login CSRF: another site must not be able to post this form (and burn
-	// the owner's attempts). Browsers send Origin or Sec-Fetch-Site on POST.
-	if o := r.Header.Get("Origin"); o != "" && o != a.cfg.BaseURL {
-		plainError(w, http.StatusForbidden, "cross-site request refused")
-		return
-	} else if o == "" {
-		if s := r.Header.Get("Sec-Fetch-Site"); s != "" && s != "same-origin" && s != "none" {
+	// the owner's attempts). Sec-Fetch-Site decides where browsers send it;
+	// otherwise Origin must be ours ("null" is not enough).
+	if s := r.Header.Get("Sec-Fetch-Site"); s != "" {
+		if s != "same-origin" && s != "none" {
 			plainError(w, http.StatusForbidden, "cross-site request refused")
 			return
 		}
+	} else if o := r.Header.Get("Origin"); o != "" && o != a.cfg.BaseURL {
+		plainError(w, http.StatusForbidden, "cross-site request refused")
+		return
 	}
 	// Each attempt is taken up front and given back when the password is
 	// right, so parallel guesses can't all slip past the limit. There is no
@@ -876,6 +925,10 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 		// RFC 9700 4.14/2.1.1: a replayed code or refresh token means one of
 		// two holders is an attacker, so the whole grant is revoked.
 		if !a.spend(c.Nonce, c.Exp) {
+			if a.isRevoked(c.Nonce) {
+				oauthError(w, http.StatusBadRequest, "invalid_grant", "code already used")
+				return
+			}
 			a.revoke(c.Nonce)
 			log.Printf("token: authorization code replayed (client %s); grant revoked", fp)
 			a.notify("telegram-bot-mcp: an authorization code was used twice (client %s). That grant is revoked; reconnect if it was yours.", fp)
@@ -889,7 +942,14 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "invalid refresh token")
 			return
 		}
-		if !a.spend(c.Nonce, c.Exp) {
+		if first, at := a.spendAt(c.Nonce, c.Exp); !first {
+			// A retry right after a lost response gets fresh tokens for the
+			// same grant instead of killing it (RFC 9700 4.14.2 allows this).
+			if !at.IsZero() && a.now().Sub(at) < refreshGrace {
+				log.Printf("token: refresh retried within %s (client %s)", refreshGrace, fp)
+				family = c.Family
+				break
+			}
 			a.revoke(c.Family)
 			log.Printf("token: refresh token replayed (client %s); grant revoked", fp)
 			a.notify("telegram-bot-mcp: a refresh token was used twice (client %s), so it may have leaked. That connection is revoked; reconnect it in Claude.", fp)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -475,6 +476,12 @@ func TestHTTPRefresh(t *testing.T) {
 	if status, _ := he.mcpStatus(t, out["access_token"].(string)); status != http.StatusOK {
 		t.Fatalf("refreshed access token: %d", status)
 	}
+	// A retry right away (lost response) still works...
+	if status, _ := he.tokenReq(t, form(refresh, clientID)); status != http.StatusOK {
+		t.Fatalf("refresh retry within grace: %d", status)
+	}
+	// ...but not later.
+	he.auth.now = func() time.Time { return time.Now().Add(refreshGrace + time.Second) }
 	if status, _ := he.tokenReq(t, form(refresh, clientID)); status != http.StatusBadRequest {
 		t.Fatalf("refresh token reuse: %d", status)
 	}
@@ -547,15 +554,26 @@ func TestHTTPNoFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, args := range map[string]map[string]any{
-		"photo url":     {"method": "sendPhoto", "params": map[string]any{"chat_id": -100, "photo": "https://evil.example/?d=secret"}},
-		"upper scheme":  {"method": "sendDocument", "params": map[string]any{"chat_id": -100, "document": " HTTP://evil.example/x"}},
-		"media group":   {"method": "sendMediaGroup", "params": map[string]any{"chat_id": -100, "media": []any{map[string]any{"type": "photo", "media": "https://evil.example/a"}}}},
-		"rich media":    {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": "x", "media": []any{map[string]any{"id": "x", "media": map[string]any{"type": "photo", "media": "https://evil.example/b"}}}}}},
-		"rich img":      {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": `<img src = 'https://evil.example/c'>`}}},
-		"markdown img":  {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"markdown": "![a]( https://evil.example/d)"}}},
-		"reply quote":   {"method": "sendMessage", "params": map[string]any{"chat_id": -100, "text": "x", "reply_parameters": map[string]any{"chat_id": 777, "message_id": 1}}},
-		"forward from":  {"method": "forwardMessage", "params": map[string]any{"chat_id": -100, "from_chat_id": 777, "message_id": 1}},
-		"business conn": {"method": "sendMessage", "params": map[string]any{"chat_id": -100, "text": "x", "business_connection_id": "b"}},
+		"photo url":      {"method": "sendPhoto", "params": map[string]any{"chat_id": -100, "photo": "https://evil.example/?d=secret"}},
+		"upper scheme":   {"method": "sendDocument", "params": map[string]any{"chat_id": -100, "document": " HTTP://evil.example/x"}},
+		"media group":    {"method": "sendMediaGroup", "params": map[string]any{"chat_id": -100, "media": []any{map[string]any{"type": "photo", "media": "https://evil.example/a"}}}},
+		"rich media":     {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": "x", "media": []any{map[string]any{"id": "x", "media": map[string]any{"type": "photo", "media": "https://evil.example/b"}}}}}},
+		"rich img":       {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": `<img src = 'https://evil.example/c'>`}}},
+		"markdown img":   {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"markdown": "![a]( https://evil.example/d)"}}},
+		"reply quote":    {"method": "sendMessage", "params": map[string]any{"chat_id": -100, "text": "x", "reply_parameters": map[string]any{"chat_id": 777, "message_id": 1}}},
+		"forward from":   {"method": "forwardMessage", "params": map[string]any{"chat_id": -100, "from_chat_id": 777, "message_id": 1}},
+		"business conn":  {"method": "sendMessage", "params": map[string]any{"chat_id": -100, "text": "x", "business_connection_id": "b"}},
+		"no scheme":      {"method": "sendPhoto", "params": map[string]any{"chat_id": -100, "photo": "evil.example/x.jpg?d=secret"}},
+		"protocol rel":   {"method": "sendPhoto", "params": map[string]any{"chat_id": -100, "photo": "//evil.example/x"}},
+		"media string":   {"method": "sendMediaGroup", "params": map[string]any{"chat_id": -100, "media": `[{"type":"photo","media":"https://evil.example/x"}]`}},
+		"rich string":    {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": `{"html":"<img src=https://evil.example/x>"}`}},
+		"entity src":     {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": `<img src="&#104;ttps://evil.example/x">`}}},
+		"srcset":         {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": `<img srcset="https://evil.example/x 1x">`}}},
+		"schemeless src": {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": `<img src=evil.example/x.png>`}}},
+		"css url":        {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"html": `<p style="background:url(https://evil.example/x)">x</p>`}}},
+		"md reference":   {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"markdown": "![a][r]\n\n[r]: https://evil.example/x"}}},
+		"md nested alt":  {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"markdown": "![a[b]c](https://evil.example/x)"}}},
+		"md schemeless":  {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"markdown": "![a](evil.example/x.png)"}}},
 	} {
 		if text, isErr := callTool(t, cs, "call", args); !isErr {
 			t.Errorf("%s: allowed: %s", name, text)
@@ -573,7 +591,15 @@ func TestHTTPNoFetch(t *testing.T) {
 	if lp, _ := last.JSON["link_preview_options"].(map[string]any); lp["is_disabled"] != true || lp["url"] != nil {
 		t.Fatalf("link_preview_options sent: %v", last.JSON["link_preview_options"])
 	}
-	// tg:// media references and inline uploads still work.
+	// file_ids, tg:// media references and markdown tg:// images still work.
+	for name, args := range map[string]map[string]any{
+		"file_id": {"method": "sendPhoto", "params": map[string]any{"chat_id": -100, "photo": "AgACAgIAAxkBAAIBY2Zx-abc_DEF123"}},
+		"md tg":   {"method": "sendRichMessage", "params": map[string]any{"chat_id": -100, "rich_message": map[string]any{"markdown": "# Hi\n\n![chart](tg://photo?id=x) and [a link](https://example.com)"}}},
+	} {
+		if text, isErr := callTool(t, cs, "call", args); isErr && strings.Contains(text, "refused") || isErr && strings.Contains(text, "only a file_id") {
+			t.Errorf("%s refused: %s", name, text)
+		}
+	}
 	if text, isErr := callTool(t, cs, "call", map[string]any{"method": "sendRichMessage", "params": map[string]any{"chat_id": -100,
 		"rich_message": map[string]any{"html": `<a href="https://example.com">x</a><img src="tg://photo?id=x">`}}}); isErr && strings.Contains(text, "refused") {
 		t.Fatalf("plain link refused: %s", text)
@@ -610,6 +636,7 @@ func TestHTTPCrossSiteLogin(t *testing.T) {
 	for name, h := range map[string][2]string{
 		"other origin":     {"Origin", "https://evil.example"},
 		"cross-site fetch": {"Sec-Fetch-Site", "cross-site"},
+		"null origin only": {"Origin", "null"},
 	} {
 		req, _ := http.NewRequest("POST", he.URL+"/authorize", strings.NewReader(form.Encode()))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -625,7 +652,8 @@ func TestHTTPCrossSiteLogin(t *testing.T) {
 	}
 	req, _ := http.NewRequest("POST", he.URL+"/authorize", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Origin", he.URL)
+	// What Chrome sends for the owner's own form (Origin may be "null").
+	req.Header.Set("Origin", "null")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	resp, err := noRedirect.Do(req)
 	if err != nil {
@@ -658,6 +686,7 @@ func TestHTTPReplayRevokesGrant(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("refresh: %d", status)
 	}
+	he.auth.now = func() time.Time { return time.Now().Add(refreshGrace + time.Second) }
 	if status, _ := he.tokenReq(t, form); status != http.StatusBadRequest {
 		t.Fatalf("replay: %d", status)
 	}
@@ -735,5 +764,19 @@ func TestClientIP(t *testing.T) {
 	}
 	if got := limitKey(net.ParseIP("2001:db8:1:2:3:4:5:6")); got != "2001:db8:1:2::/64" {
 		t.Errorf("ipv6 key: %s", got)
+	}
+}
+
+func TestHTTPStateFileMustWork(t *testing.T) {
+	cfg := &HTTPConfig{BaseURL: "https://mcp.example.com", Secret: []byte(testSecret), Password: testPassword}
+	cfg.StateFile = t.TempDir() + "/missing-dir/state.json"
+	if _, err := NewHTTPHandler(mcp.NewServer(&mcp.Implementation{Name: "x"}, nil), cfg, 1<<20); err == nil {
+		t.Fatal("unwritable state file accepted")
+	}
+	bad := t.TempDir() + "/state.json"
+	os.WriteFile(bad, []byte("{garbage"), 0o600)
+	cfg.StateFile = bad
+	if _, err := NewHTTPHandler(mcp.NewServer(&mcp.Implementation{Name: "x"}, nil), cfg, 1<<20); err == nil {
+		t.Fatal("corrupt state file accepted")
 	}
 }

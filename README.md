@@ -138,7 +138,8 @@ Connectors, Add custom connector.
 | `TELEGRAM_MCP_PUBLIC_URL` | Required. The public origin, e.g. `https://mcp.example.com` (https only). |
 | `TELEGRAM_MCP_SECRET` | Required, 32+ characters (`openssl rand -hex 32`). Signs client ids, codes and tokens. |
 | `TELEGRAM_MCP_PASSWORD` | Required, 20+ characters, from a password generator. Typed on the authorize page. |
-| `TELEGRAM_MCP_STATE_FILE` | Recommended. A file on a volume that keeps spent codes and refresh tokens and revoked grants across restarts. |
+| `TELEGRAM_MCP_STATE_FILE` | Recommended. A file on a volume that keeps spent codes and refresh tokens and revoked grants across restarts. The server won't start if it can't read or write it. |
+| `TELEGRAM_MCP_ALERT_CHAT` | Where approval and replay alerts go. Must be an allowed chat; defaults to the only allowed chat, if there is just one. |
 | `TELEGRAM_MCP_TRUSTED_PROXIES` | Peers whose `X-Forwarded-For` is used for the client address. Default `127.0.0.1,::1`. Only the reverse proxy belongs here. |
 | `TELEGRAM_MCP_STATIC_TOKEN` | Optional, 32+ characters. Also accepted as `Authorization: Bearer <token>`, for clients that send a fixed header instead of OAuth. Never expires; prefer OAuth. |
 
@@ -148,20 +149,23 @@ Docker Compose reads `KEY=   # comment` as the value `# comment`.
 HTTP mode is stricter than stdio:
 
 - `TELEGRAM_ALLOWED_CHATS` and `TELEGRAM_ALLOWED_METHODS` are both required; the server won't start without them.
-- Nothing makes Telegram fetch a URL, so data can't leave in a query string even through an allowed chat: files and
-  media by URL (`photo`, `document`, `media`, `rich_message.media`, ...) and external images in rich messages are
-  refused, and `link_preview_options` is forced to `{"is_disabled": true}`. Send files inline with `upload`, or by
-  `file_id`.
+- Nothing makes Telegram fetch a URL, so data can't leave in a query string even through an allowed chat. File params
+  (`photo`, `document`, `media`, `rich_message.media`, ...) accept only a `file_id` or `attach://name`; rich messages
+  may load media only by `tg://` reference (entities decoded first; `src`, `srcset`, `poster`, CSS `url()`, `<svg>`,
+  `<link>` and the like are checked; Markdown images must point at `tg://`, reference definitions are refused); objects
+  passed as JSON strings are refused; and `link_preview_options` is forced to `{"is_disabled": true}` on
+  `sendMessage`, `editMessageText` and `sendRichMessage`. Send files inline with `upload`.
 - Uploads by local path are off.
 - `TELEGRAM_MAX_UPLOAD_MB` defaults to 5 (the request carries the file base64-encoded, and decoding holds several
   copies); request bodies are capped to match, and at most 4 `/mcp` requests run at once. Give the container about
   256 MB and `GOMEMLIMIT=200MiB`.
 - Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`, and the `claude.com` one) can be registered as a
   redirect URI, PKCE S256 is required, and codes and refresh tokens are single use with rotation. A replayed code or
-  refresh token revokes that whole grant (RFC 9700) and alerts you.
-- Every approved connection sends an alert to the first allowed chat, with the client and its address. If you didn't
+  refresh token revokes that whole grant (RFC 9700) and alerts you; a refresh retried within 30 seconds (a lost
+  response) gets fresh tokens instead.
+- Every approved connection sends an alert to the alert chat, with the client and its address. If you didn't
   just connect, change the secret and the password.
-- The authorize page refuses cross-site posts (Origin / Sec-Fetch-Site), sends `frame-ancestors 'none'`, `no-store` and
+- The authorize page refuses cross-site posts (`Sec-Fetch-Site`, else `Origin`), sends `frame-ancestors 'none'`, `no-store` and
   `no-referrer`, and tells you to continue only if you started the connection yourself: anyone can register a client,
   so never approve a link someone sent you.
 - 5 wrong passwords from one address (IPv6: one /64) lock it out, with one more attempt every 3 minutes. There is no
