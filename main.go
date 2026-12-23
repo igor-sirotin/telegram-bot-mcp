@@ -10,9 +10,11 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,6 +35,7 @@ const defaultKeychainService = "telegram-bot-mcp"
 
 func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
+	httpAddr := flag.String("http", "", "serve Streamable HTTP with OAuth on this address (e.g. 127.0.0.1:8093) instead of stdio")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(version)
@@ -61,6 +64,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *httpAddr != "" {
+		if err := runHTTP(*httpAddr, client, policy); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if policy.Chats == nil {
 		log.Print("warning: TELEGRAM_ALLOWED_CHATS is not set; calls may target any chat the bot can reach")
 	}
@@ -72,6 +81,28 @@ func main() {
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// runHTTP serves the tools to remote clients. It is stricter than stdio mode:
+// a chat allowlist is required and uploads by local path are off.
+func runHTTP(addr string, client *Client, policy *Policy) error {
+	cfg, err := HTTPConfigFromEnv(os.LookupEnv)
+	if err != nil {
+		return err
+	}
+	if policy.Chats == nil {
+		return errors.New("HTTP mode needs TELEGRAM_ALLOWED_CHATS")
+	}
+	policy.NoPaths = true
+	if v, ok := os.LookupEnv("TELEGRAM_MAX_UPLOAD_MB"); !ok || strings.TrimSpace(v) == "" {
+		policy.MaxUploadBytes = defaultRemoteUploadBytes
+	}
+	// Files arrive base64 encoded inside the JSON-RPC request.
+	maxBody := policy.MaxUploadBytes/3*4 + 1<<20
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	log.Printf("%s serving %s/mcp on %s", version, cfg.BaseURL, addr)
+	return RunHTTP(ctx, addr, NewHTTPHandler(NewServer(client, policy), cfg, maxBody))
 }
 
 // loadToken reads TELEGRAM_BOT_TOKEN, or on macOS falls back to the login

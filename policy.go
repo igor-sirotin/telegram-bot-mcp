@@ -49,6 +49,9 @@ type Policy struct {
 	Chats          map[string]bool // canonical ids / lowercase @usernames; nil: any chat
 	UploadDirs     []string        // nil: no folder restriction (see ResolveUpload)
 	MaxUploadBytes int64
+	// NoPaths turns uploads by local path off whatever else is set. The HTTP
+	// mode sets it: a remote client must never read files on the server.
+	NoPaths bool
 }
 
 func lowerSet(items []string) map[string]bool {
@@ -256,7 +259,7 @@ func CheckFileField(field string, params map[string]any) error {
 // TELEGRAM_ALLOWED_CHATS limits where they can go; with neither, a prompt
 // injection could send any file to any chat.
 func (p *Policy) PathUploads() bool {
-	return len(p.UploadDirs) > 0 || p.Chats != nil
+	return !p.NoPaths && (len(p.UploadDirs) > 0 || p.Chats != nil)
 }
 
 // sensitivePath reports why a path must not be uploaded when no
@@ -308,6 +311,9 @@ func homeDirs() []string {
 
 // ResolveUpload returns the real path of a file allowed for upload.
 func (p *Policy) ResolveUpload(path string) (string, os.FileInfo, error) {
+	if p.NoPaths {
+		return "", nil, errors.New("uploads by path are disabled on this server; pass the content inline (text or base64)")
+	}
 	if !p.PathUploads() {
 		return "", nil, errors.New("uploads by path need TELEGRAM_ALLOWED_CHATS or TELEGRAM_UPLOAD_DIRS; pass the content inline instead")
 	}

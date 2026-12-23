@@ -1,7 +1,8 @@
 # telegram-bot-mcp
 
 A small local MCP server that gives Claude the whole [Telegram Bot API](https://core.telegram.org/bots/api) through two tools.
-It runs over stdio (Claude Desktop, Claude Code), is a single Go binary, and talks only to `api.telegram.org`.
+It runs over stdio (Claude Desktop, Claude Code) or, for Claude on the web and cloud tasks, over HTTP with OAuth
+([Remote (HTTP) mode](#remote-http-mode)). It is a single Go binary and talks only to `api.telegram.org`.
 
 It is built for sending. Methods that receive updates or change where they go (`getUpdates`, `setWebhook`,
 `deleteWebhook`, `getWebhookInfo`, `logOut`, `close`) are denied by default, so it can share a bot with whatever already
@@ -114,6 +115,45 @@ Set it. Claude reads web pages, mail and documents, and any of them can carry a 
 keeps such text from sending your data to someone else's chat. Without it the server logs a warning at startup.
 For an unattended job, also narrow `TELEGRAM_ALLOWED_METHODS` to what the job needs (e.g. `sendMessage,sendDocument`),
 since admin methods (`deleteMessage`, `banChatMember`, `createChatInviteLink`, ...) are allowed by default.
+
+## Remote (HTTP) mode
+
+`-http <addr>` serves the same tools over Streamable HTTP at `/mcp`, so Claude on the web, Claude cloud sessions and
+scheduled tasks can use it as a custom connector. The server is its own small OAuth 2.1 authorization server for one
+owner: Claude registers itself (dynamic client registration), you approve it once by typing the owner password on the
+server's `/authorize` page, and Claude gets a 1-hour access token and a 30-day refresh token.
+
+```sh
+docker build -t telegram-bot-mcp .
+docker run --env-file .env -p 127.0.0.1:8093:8093 telegram-bot-mcp   # default command: -http :8093
+```
+
+Put it behind a TLS reverse proxy, then add `https://<host>/mcp` in Claude under Settings, Connectors, Add custom
+connector.
+
+| Variable | Effect |
+| --- | --- |
+| `TELEGRAM_MCP_PUBLIC_URL` | Required. The public origin, e.g. `https://mcp.example.com` (https only). |
+| `TELEGRAM_MCP_SECRET` | Required, 32+ characters (`openssl rand -hex 32`). Signs client ids, codes and tokens; change it to revoke all of them. |
+| `TELEGRAM_MCP_PASSWORD` | Required, 16+ characters. Typed on the authorize page. Use a generated one. |
+| `TELEGRAM_MCP_STATIC_TOKEN` | Optional, 32+ characters. Also accepted as `Authorization: Bearer <token>`, for clients that send a fixed header instead of OAuth. |
+
+HTTP mode is stricter than stdio:
+
+- `TELEGRAM_ALLOWED_CHATS` is required; the server won't start without it.
+- Uploads by local path are off. Files go inline (`text` or `base64`) or as a URL or `file_id`.
+- `TELEGRAM_MAX_UPLOAD_MB` defaults to 10 (the request carries the file base64-encoded); request bodies are capped to match.
+- Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`, and the `claude.com` one) can be registered as a
+  redirect URI, PKCE S256 is required, and codes and refresh tokens are single use (refresh tokens rotate).
+- 5 wrong passwords lock the authorize page; it unlocks one attempt every 3 minutes, so guessing is capped at
+  about 480 tries a day. `/mcp` allows bursts of 60 requests, then one a second.
+- The authorize page sends `frame-ancestors 'none'`, `no-store` and `no-referrer`.
+- Nothing is stored. Restarting the server forgets which codes and refresh tokens were spent; their signatures and
+  expiry still hold.
+
+Use a separate bot for it, and narrow `TELEGRAM_ALLOWED_METHODS` to what remote jobs need, e.g.
+`sendMessage,sendRichMessage,sendDocument,sendPhoto`. Anyone with the password, or a token, can send what those methods
+allow to the allowed chats, and nothing else.
 
 ## Security notes
 
