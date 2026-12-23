@@ -63,6 +63,9 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 		if err := p.CheckTargets(in.Params); err != nil {
 			return toolError(err), nil, nil
 		}
+		if err := p.CheckFetch(in.Method, in.Params); err != nil {
+			return toolError(err), nil, nil
+		}
 		res, err := c.Call(ctx, in.Method, in.Params)
 		return result(res, err), nil, nil
 	})
@@ -84,6 +87,9 @@ func NewServer(c *Client, p *Policy) *mcp.Server {
 			return toolError(err), nil, nil
 		}
 		if err := p.CheckTargets(in.Params); err != nil {
+			return toolError(err), nil, nil
+		}
+		if err := p.CheckFetch(in.Method, in.Params); err != nil {
 			return toolError(err), nil, nil
 		}
 		if _, ok := in.Params["chat_id"]; p.Chats != nil && !ok {
@@ -133,6 +139,9 @@ func policyNote(p *Policy) string {
 	}
 	if p.Chats != nil {
 		parts = append(parts, "allowed chat_id values: "+keys(p.Chats))
+	}
+	if p.NoFetch {
+		parts = append(parts, "no URLs for files or images (send them with upload, inline); link previews are off")
 	}
 	if len(parts) == 0 {
 		return ""

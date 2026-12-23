@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"math"
 	"os"
 	"os/user"
@@ -28,8 +30,14 @@ var DefaultDenied = []string{
 // while TELEGRAM_ALLOWED_CHATS is set.
 var inlineOnly = []string{"answerInlineQuery", "answerWebAppQuery", "savePreparedInlineMessage"}
 
-// targetKeys are params that name a chat or user a call acts on.
-var targetKeys = []string{"chat_id", "user_id"}
+// targetKeys are params that name a chat or user a call acts on or reads
+// from. They are checked at the top level and inside targetObjects.
+var targetKeys = []string{"chat_id", "user_id", "from_chat_id", "sender_chat_id"}
+
+// targetObjects are nested params whose own chat_id/user_id name a chat:
+// reply_parameters can quote a message from another chat, scope sets
+// commands for one.
+var targetObjects = []string{"reply_parameters", "scope"}
 
 var (
 	methodName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
@@ -49,6 +57,14 @@ type Policy struct {
 	Chats          map[string]bool // canonical ids / lowercase @usernames; nil: any chat
 	UploadDirs     []string        // nil: no folder restriction (see ResolveUpload)
 	MaxUploadBytes int64
+	// NoPaths turns uploads by local path off whatever else is set. The HTTP
+	// mode sets it: a remote client must never read files on the server.
+	NoPaths bool
+	// NoFetch refuses parameters that make Telegram's servers fetch a URL
+	// (files by URL, images in rich messages) and turns link previews off,
+	// so a prompt injection can't leak data in a URL's query string even
+	// through an allowed chat. The HTTP mode sets it.
+	NoFetch bool
 }
 
 func lowerSet(items []string) map[string]bool {
@@ -165,18 +181,45 @@ func (p *Policy) CheckMethod(method string) error {
 // value that was allowed. Keys that differ from a target key only in case are
 // refused rather than guessed at.
 func (p *Policy) CheckTargets(params map[string]any) error {
+	if err := p.checkTargetsIn(params, ""); err != nil {
+		return err
+	}
+	for _, o := range targetObjects {
+		for k := range params {
+			if k != o && strings.EqualFold(k, o) {
+				return fmt.Errorf("param %q: use %q", k, o)
+			}
+		}
+		if v, ok := params[o]; ok && v != nil {
+			m, ok := v.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s must be an object", o)
+			}
+			if err := p.checkTargetsIn(m, o+"."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Policy) checkTargetsIn(params map[string]any, prefix string) error {
 	for k := range params {
 		for _, t := range targetKeys {
 			if k != t && strings.EqualFold(k, t) {
-				return fmt.Errorf("param %q: use %q", k, t)
+				return fmt.Errorf("param %s%q: use %q", prefix, k, t)
 			}
 		}
 	}
 	if p.Chats == nil {
 		return nil
 	}
-	if _, ok := params["inline_message_id"]; ok {
-		return errors.New("inline_message_id is refused while TELEGRAM_ALLOWED_CHATS is set; edit by chat_id and message_id")
+	if prefix == "" {
+		for _, k := range []string{"inline_message_id", "business_connection_id"} {
+			if _, ok := params[k]; ok {
+				return fmt.Errorf("%s is refused while TELEGRAM_ALLOWED_CHATS is set", k)
+			}
+		}
 	}
 	for _, k := range targetKeys {
 		v, ok := params[k]
@@ -185,10 +228,10 @@ func (p *Policy) CheckTargets(params map[string]any) error {
 		}
 		id, err := targetString(v)
 		if err != nil {
-			return fmt.Errorf("%s: %w", k, err)
+			return fmt.Errorf("%s%s: %w", prefix, k, err)
 		}
 		if !p.Chats[id] {
-			return fmt.Errorf("%s %s is not in TELEGRAM_ALLOWED_CHATS", k, id)
+			return fmt.Errorf("%s%s %s is not in TELEGRAM_ALLOWED_CHATS", prefix, k, id)
 		}
 		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
 			params[k] = n
@@ -197,6 +240,125 @@ func (p *Policy) CheckTargets(params map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// fileKeys are params (at any depth) that take an InputFile, which may be a
+// URL for Telegram to download.
+var fileKeys = map[string]bool{
+	"photo": true, "document": true, "video": true, "audio": true, "animation": true, "voice": true,
+	"video_note": true, "sticker": true, "thumbnail": true, "thumb": true, "cover": true, "media": true,
+	"png_sticker": true, "tgs_sticker": true, "webm_sticker": true, "photo_url": true, "thumbnail_url": true,
+}
+
+var (
+	// Under NoFetch a file param may only name a file already on Telegram or
+	// an uploaded part; anything else could be a URL (with or without a
+	// scheme) that Telegram downloads.
+	fileIDOrAttach = regexp.MustCompile(`^(attach://[A-Za-z0-9_]{1,64}|[A-Za-z0-9_-]{20,255})$`)
+	// richSource finds attributes that load a resource; their values must be
+	// tg:// references to media passed in rich_message.media.
+	richSource   = regexp.MustCompile(`(?i)\b(src|srcset|poster|data|background|lowsrc|action|formaction)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)`)
+	richFetchTag = regexp.MustCompile(`(?i)(url\s*\(|@import|<\s*(link|meta|base|iframe|frame|object|embed|source|track|script|style|svg|image|form|input)\b)`)
+	mdImage      = regexp.MustCompile(`!\[`)
+	mdTgImage    = regexp.MustCompile(`!\[[^\]\[\n]*\]\(\s*<?tg://`)
+	mdRefDef     = regexp.MustCompile(`(?m)^\s{0,3}\[[^\]\n]+\]:\s*\S`)
+)
+
+// linkPreviewMethods get link_preview_options forced off under NoFetch.
+var linkPreviewMethods = map[string]bool{"sendmessage": true, "editmessagetext": true, "sendrichmessage": true}
+
+// CheckFetch enforces NoFetch: nothing in params may make Telegram's servers
+// fetch a URL. File params must be file_ids or attach:// parts, rich messages
+// may only show media by tg:// reference, objects may not be smuggled in as
+// JSON strings, and link previews are off.
+func (p *Policy) CheckFetch(method string, params map[string]any) error {
+	if !p.NoFetch {
+		return nil
+	}
+	if err := checkNoFetch(params, ""); err != nil {
+		return err
+	}
+	if linkPreviewMethods[strings.ToLower(method)] {
+		params["link_preview_options"] = map[string]any{"is_disabled": true}
+	}
+	return nil
+}
+
+func checkNoFetch(v any, path string) error {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, x := range v {
+			kp := path + k
+			s, ok := x.(string)
+			if !ok {
+				if err := checkNoFetch(x, kp+"."); err != nil {
+					return err
+				}
+				continue
+			}
+			lk := strings.ToLower(k)
+			switch {
+			case fileKeys[lk]:
+				if !fileIDOrAttach.MatchString(s) {
+					return fmt.Errorf("%s: only a file_id or attach://name is accepted on this server (Telegram would fetch a URL); send the file inline with upload", kp)
+				}
+			case lk == "html":
+				if err := checkRichHTML(s); err != nil {
+					return fmt.Errorf("%s: %w", kp, err)
+				}
+			case lk == "markdown":
+				if err := checkRichMarkdown(s); err != nil {
+					return fmt.Errorf("%s: %w", kp, err)
+				}
+			default:
+				// The Bot API also takes any object or array param as a JSON
+				// string, which this check could not see into.
+				if t := strings.TrimSpace(s); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+					return fmt.Errorf("%s: pass objects and arrays as JSON values, not as strings", kp)
+				}
+			}
+		}
+	case []any:
+		for i, x := range v {
+			if s, ok := x.(string); ok {
+				if t := strings.TrimSpace(s); (strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")) && json.Valid([]byte(t)) {
+					return fmt.Errorf("%s%d: pass objects and arrays as JSON values, not as strings", path, i)
+				}
+				continue
+			}
+			if err := checkNoFetch(x, fmt.Sprintf("%s%d.", path, i)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+const noExternal = "external resources are refused on this server; put images in rich_message.media and reference them as tg://photo?id=..."
+
+func checkRichHTML(s string) error {
+	u := html.UnescapeString(s)
+	if richFetchTag.MatchString(u) {
+		return errors.New(noExternal)
+	}
+	for _, m := range richSource.FindAllStringSubmatch(u, -1) {
+		val := strings.TrimSpace(strings.Trim(m[2], `"'`))
+		if !strings.HasPrefix(strings.ToLower(val), "tg://") {
+			return errors.New(noExternal)
+		}
+	}
+	return nil
+}
+
+func checkRichMarkdown(s string) error {
+	if mdRefDef.MatchString(s) {
+		return errors.New("reference-style link definitions are refused on this server; use inline links")
+	}
+	if len(mdImage.FindAllStringIndex(s, -1)) != len(mdTgImage.FindAllStringIndex(s, -1)) {
+		return errors.New(noExternal)
+	}
+	// Inline HTML is allowed in Markdown too.
+	return checkRichHTML(s)
 }
 
 // canonicalTarget normalises a chat or user id: integers in decimal without
@@ -238,7 +400,8 @@ func CheckFileField(field string, params map[string]any) error {
 	if !fieldName.MatchString(field) {
 		return fmt.Errorf("invalid file field %q", field)
 	}
-	for _, t := range []string{"chat_id", "user_id", "inline_message_id"} {
+	reserved := append(append([]string{"inline_message_id", "business_connection_id"}, targetKeys...), targetObjects...)
+	for _, t := range reserved {
 		if strings.EqualFold(field, t) {
 			return fmt.Errorf("file field %q is not allowed", field)
 		}
@@ -256,7 +419,7 @@ func CheckFileField(field string, params map[string]any) error {
 // TELEGRAM_ALLOWED_CHATS limits where they can go; with neither, a prompt
 // injection could send any file to any chat.
 func (p *Policy) PathUploads() bool {
-	return len(p.UploadDirs) > 0 || p.Chats != nil
+	return !p.NoPaths && (len(p.UploadDirs) > 0 || p.Chats != nil)
 }
 
 // sensitivePath reports why a path must not be uploaded when no
@@ -308,6 +471,9 @@ func homeDirs() []string {
 
 // ResolveUpload returns the real path of a file allowed for upload.
 func (p *Policy) ResolveUpload(path string) (string, os.FileInfo, error) {
+	if p.NoPaths {
+		return "", nil, errors.New("uploads by path are disabled on this server; pass the content inline (text or base64)")
+	}
 	if !p.PathUploads() {
 		return "", nil, errors.New("uploads by path need TELEGRAM_ALLOWED_CHATS or TELEGRAM_UPLOAD_DIRS; pass the content inline instead")
 	}
