@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -672,5 +674,22 @@ func TestInvisibleFilenameChars(t *testing.T) {
 		if _, _, err := withFilename(UploadPart{Filename: name}, 1); err != nil {
 			t.Fatalf("%q refused: %v", name, err)
 		}
+	}
+}
+
+func TestServerInfoIcon(t *testing.T) {
+	cs, _ := setup(t, nil)
+	info := cs.InitializeResult().ServerInfo
+	if info.Title != "Telegram" || len(info.Icons) != 1 {
+		t.Fatalf("server info = %+v", info)
+	}
+	icon := info.Icons[0]
+	const prefix = "data:image/svg+xml;base64,"
+	if !strings.HasPrefix(icon.Source, prefix) || icon.MIMEType != "image/svg+xml" {
+		t.Fatalf("icon = %.60s %s", icon.Source, icon.MIMEType)
+	}
+	svg, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(icon.Source, prefix))
+	if err != nil || !bytes.HasPrefix(svg, []byte("<svg ")) || bytes.Contains(svg, []byte("<script")) || bytes.Contains(svg, []byte("href")) {
+		t.Fatalf("icon svg: %v %.80s", err, svg)
 	}
 }

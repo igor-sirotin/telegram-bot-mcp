@@ -38,7 +38,14 @@ const maxFiles = 10
 func boolPtr(b bool) *bool { return &b }
 
 func NewServer(c *Client, p *Policy) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "telegram-bot-mcp", Version: version}, nil)
+	s := mcp.NewServer(&mcp.Implementation{
+		Name:        "telegram-bot-mcp",
+		Title:       "Telegram",
+		Description: "Send messages and files through a Telegram bot.",
+		Version:     version,
+		WebsiteURL:  "https://github.com/igor-sirotin/telegram-bot-mcp",
+		Icons:       []mcp.Icon{{Source: iconURI, MIMEType: "image/svg+xml", Sizes: []string{"any"}}},
+	}, nil)
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "call",
