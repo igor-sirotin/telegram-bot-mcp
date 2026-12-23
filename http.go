@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -49,7 +50,11 @@ const (
 
 	// defaultRemoteUploadBytes is the upload limit in HTTP mode unless
 	// TELEGRAM_MAX_UPLOAD_MB says otherwise: files arrive base64 in the request.
-	defaultRemoteUploadBytes = 10 << 20
+	defaultRemoteUploadBytes = 5 << 20
+
+	// maxConcurrentCalls bounds memory: a request with an inline file holds
+	// several copies of it while it is decoded.
+	maxConcurrentCalls = 4
 )
 
 // HTTPConfig is read from the environment in HTTP mode.
@@ -59,6 +64,27 @@ type HTTPConfig struct {
 	Password    string // the owner's password on the authorize page
 	StaticToken string // optional bearer token for clients that send a fixed header
 	Redirects   []string
+	Proxies     []*net.IPNet // peers whose X-Forwarded-For is trusted
+	StateFile   string       // optional: where spent nonces and revoked grants survive restarts
+
+	// Notify, if set, tells the owner about grants and replayed tokens
+	// (main sends it to the first allowed chat).
+	Notify func(text string)
+}
+
+// secretValue rejects values that are really unfilled .env placeholders or
+// comments ("KEY=   # comment" parses as "# comment" in Docker Compose).
+func secretValue(name, v string, minLen int) error {
+	if len(v) < minLen {
+		return fmt.Errorf("%s must be at least %d characters", name, minLen)
+	}
+	if strings.HasPrefix(v, "#") || strings.HasPrefix(v, "$(") || strings.HasPrefix(v, "${") || strings.Contains(v, "openssl ") {
+		return fmt.Errorf("%s looks like a comment or an unexpanded command, not a generated value", name)
+	}
+	if distinct(v) < 10 {
+		return fmt.Errorf("%s is too repetitive; generate it", name)
+	}
+	return nil
 }
 
 func HTTPConfigFromEnv(getenv func(string) (string, bool)) (*HTTPConfig, error) {
@@ -82,31 +108,51 @@ func HTTPConfigFromEnv(getenv func(string) (string, bool)) (*HTTPConfig, error) 
 	cfg.BaseURL = u.Scheme + "://" + strings.ToLower(u.Host)
 
 	secret := get("TELEGRAM_MCP_SECRET")
-	if len(secret) < 32 {
-		return nil, errors.New("TELEGRAM_MCP_SECRET must be at least 32 characters (openssl rand -hex 32)")
+	if err := secretValue("TELEGRAM_MCP_SECRET", secret, 32); err != nil {
+		return nil, fmt.Errorf("%w (openssl rand -hex 32)", err)
 	}
 	cfg.Secret = []byte(secret)
 
 	cfg.Password = get("TELEGRAM_MCP_PASSWORD")
-	if len(cfg.Password) < 16 {
-		return nil, errors.New("TELEGRAM_MCP_PASSWORD must be at least 16 characters")
-	}
-	if distinct(cfg.Password) < 8 {
-		return nil, errors.New("TELEGRAM_MCP_PASSWORD is too repetitive; generate one (openssl rand -base64 18)")
+	if err := secretValue("TELEGRAM_MCP_PASSWORD", cfg.Password, 20); err != nil {
+		return nil, fmt.Errorf("%w (use a generated password)", err)
 	}
 	if cfg.Password == secret {
 		return nil, errors.New("TELEGRAM_MCP_PASSWORD must differ from TELEGRAM_MCP_SECRET")
 	}
 
 	if v := get("TELEGRAM_MCP_STATIC_TOKEN"); v != "" {
-		if len(v) < 32 {
-			return nil, errors.New("TELEGRAM_MCP_STATIC_TOKEN must be at least 32 characters")
+		if err := secretValue("TELEGRAM_MCP_STATIC_TOKEN", v, 32); err != nil {
+			return nil, err
 		}
 		if v == secret || v == cfg.Password {
 			return nil, errors.New("TELEGRAM_MCP_STATIC_TOKEN must differ from the secret and the password")
 		}
 		cfg.StaticToken = v
 	}
+
+	proxies := get("TELEGRAM_MCP_TRUSTED_PROXIES")
+	if proxies == "" {
+		proxies = "127.0.0.1/32,::1/128"
+	}
+	for _, s := range splitList(proxies) {
+		if !strings.Contains(s, "/") {
+			if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+				s += "/32"
+			} else {
+				s += "/128"
+			}
+		}
+		_, n, err := net.ParseCIDR(s)
+		if err != nil {
+			return nil, fmt.Errorf("TELEGRAM_MCP_TRUSTED_PROXIES: %w", err)
+		}
+		if ones, _ := n.Mask.Size(); ones == 0 {
+			return nil, errors.New("TELEGRAM_MCP_TRUSTED_PROXIES: refusing a catch-all range")
+		}
+		cfg.Proxies = append(cfg.Proxies, n)
+	}
+	cfg.StateFile = get("TELEGRAM_MCP_STATE_FILE")
 	return cfg, nil
 }
 
@@ -127,6 +173,8 @@ type claims struct {
 	Redirect  string   `json:"r,omitempty"` // code: the redirect_uri it was issued for
 	Challenge string   `json:"x,omitempty"` // code: PKCE S256 challenge
 	Nonce     string   `json:"n,omitempty"` // codes and refresh tokens are single use
+	Family    string   `json:"f,omitempty"` // access and refresh: the grant (code nonce) they descend from
+	Issued    int64    `json:"i,omitempty"` // client: registration time
 	Redirects []string `json:"u,omitempty"` // client: registered redirect URIs
 	Name      string   `json:"m,omitempty"` // client: client_name
 }
@@ -143,31 +191,127 @@ type authServer struct {
 	keys map[string][]byte
 	now  func() time.Time
 
-	mu       sync.Mutex
-	used     map[string]time.Time // spent code and refresh nonces, until they expire
-	logins   *limiter             // failed password attempts, per client IP
-	loginAll *bucket              // failed password attempts in total
-	regs     *bucket              // client registrations
-	calls    *bucket              // MCP requests
+	mu      sync.Mutex
+	used    map[string]time.Time // spent code and refresh nonces, until they expire
+	revoked map[string]time.Time // grants (token families) revoked after a replay
+
+	logins *limiter      // failed password attempts, per client address
+	regs   *bucket       // client registrations
+	calls  *bucket       // MCP requests
+	slots  chan struct{} // concurrent MCP requests
 }
 
 func newAuthServer(cfg *HTTPConfig) *authServer {
 	a := &authServer{
-		cfg:      cfg,
-		keys:     map[string][]byte{},
-		now:      time.Now,
-		used:     map[string]time.Time{},
-		logins:   newLimiter(5, 3*time.Minute),
-		loginAll: newBucket(100, 36*time.Second), // 100 an hour
-		regs:     newBucket(30, time.Minute),
-		calls:    newBucket(60, time.Second),
+		cfg:     cfg,
+		keys:    map[string][]byte{},
+		now:     time.Now,
+		used:    map[string]time.Time{},
+		revoked: map[string]time.Time{},
+		logins:  newLimiter(5, 3*time.Minute),
+		regs:    newBucket(600, 100*time.Millisecond),
+		calls:   newBucket(60, time.Second),
+		slots:   make(chan struct{}, maxConcurrentCalls),
 	}
+	// Keys are bound to this server's URL (tokens are only good here, RFC 8707
+	// audience) and to the password, so changing either revokes everything.
+	pw := sha256.Sum256([]byte(cfg.Password))
 	for _, k := range []string{kindClient, kindCode, kindAccess, kindRefresh} {
 		m := hmac.New(sha256.New, cfg.Secret)
-		m.Write([]byte("telegram-bot-mcp/" + k))
+		m.Write([]byte("telegram-bot-mcp\x00" + cfg.BaseURL + "\x00" + b64.EncodeToString(pw[:]) + "\x00" + k))
 		a.keys[k] = m.Sum(nil)
 	}
 	return a
+}
+
+// state is what survives a restart when TELEGRAM_MCP_STATE_FILE is set.
+type state struct {
+	Used    map[string]int64 `json:"used"`
+	Revoked map[string]int64 `json:"revoked"`
+}
+
+func (a *authServer) loadState() error {
+	if a.cfg.StateFile == "" {
+		return nil
+	}
+	b, err := os.ReadFile(a.cfg.StateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var s state
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("%s: %w", a.cfg.StateFile, err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for n, e := range s.Used {
+		a.used[n] = time.Unix(e, 0)
+	}
+	for f, e := range s.Revoked {
+		a.revoked[f] = time.Unix(e, 0)
+	}
+	return nil
+}
+
+// saveStateLocked writes the state file; a.mu must be held. A failure is
+// logged, not fatal: the in-memory state still holds.
+func (a *authServer) saveStateLocked() {
+	if a.cfg.StateFile == "" {
+		return
+	}
+	s := state{Used: map[string]int64{}, Revoked: map[string]int64{}}
+	for n, t := range a.used {
+		s.Used[n] = t.Unix()
+	}
+	for f, t := range a.revoked {
+		s.Revoked[f] = t.Unix()
+	}
+	b, _ := json.Marshal(s)
+	tmp := a.cfg.StateFile + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		log.Printf("state: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, a.cfg.StateFile); err != nil {
+		log.Printf("state: %v", err)
+	}
+}
+
+func (a *authServer) pruneLocked(now time.Time) {
+	for n, t := range a.used {
+		if now.After(t) {
+			delete(a.used, n)
+		}
+	}
+	for f, t := range a.revoked {
+		if now.After(t) {
+			delete(a.revoked, f)
+		}
+	}
+}
+
+// revoke ends a grant: its access and refresh tokens stop working.
+func (a *authServer) revoke(family string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.revoked[family] = a.now().Add(refreshTTL + time.Hour)
+	a.saveStateLocked()
+}
+
+func (a *authServer) isRevoked(family string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.revoked[family]
+	return ok
+}
+
+func (a *authServer) notify(format string, args ...any) {
+	if a.cfg.Notify != nil {
+		go a.cfg.Notify(fmt.Sprintf(format, args...))
+	}
 }
 
 // pkceVerifier is RFC 7636's code_verifier syntax.
@@ -213,16 +357,12 @@ func (a *authServer) verify(kind, tok string) (*claims, error) {
 func (a *authServer) spend(nonce string, exp int64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := a.now()
-	for n, t := range a.used {
-		if now.After(t) {
-			delete(a.used, n)
-		}
-	}
+	a.pruneLocked(a.now())
 	if _, ok := a.used[nonce]; ok {
 		return false
 	}
 	a.used[nonce] = time.Unix(exp, 0)
+	a.saveStateLocked()
 	return true
 }
 
@@ -335,24 +475,39 @@ func (l *limiter) get(key string, now time.Time) *bucket {
 	return b
 }
 
-// clientIP is the caller's address. Behind a reverse proxy every request
-// comes from loopback, or in a container from the Docker bridge (a private
-// address), so from such a peer the last X-Forwarded-For entry (the one the
-// proxy added) is used. A public peer's header is never trusted.
-func clientIP(r *http.Request) string {
+// clientIP is the caller's address. From a peer in TELEGRAM_MCP_TRUSTED_PROXIES
+// (the reverse proxy, which replaces the header) the last X-Forwarded-For entry
+// is used; any other peer's header is ignored.
+func (a *authServer) clientIP(r *http.Request) net.IP {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
+	peer := net.ParseIP(host)
+	if peer == nil {
+		return net.IPv4zero
+	}
+	for _, n := range a.cfg.Proxies {
+		if !n.Contains(peer) {
+			continue
+		}
 		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 			parts := strings.Split(xff[len(xff)-1], ",")
 			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
-				return ip.String()
+				return ip
 			}
 		}
+		break
 	}
-	return host
+	return peer
+}
+
+// limitKey groups IPv6 clients by /64, which one host usually owns whole.
+func limitKey(ip net.IP) string {
+	if ip.To4() == nil {
+		return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip.String()
 }
 
 // NewHTTPHandler serves the MCP endpoint and the OAuth endpoints Claude uses.
@@ -363,6 +518,9 @@ func NewHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) http.Han
 
 func newHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) (http.Handler, *authServer) {
 	a := newAuthServer(cfg)
+	if err := a.loadState(); err != nil {
+		log.Printf("state: %v (starting without it)", err)
+	}
 	prmURL := cfg.BaseURL + "/.well-known/oauth-protected-resource/mcp"
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
@@ -377,6 +535,12 @@ func newHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) (http.Ha
 		if !a.calls.take(a.now()) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
+		select {
+		case a.slots <- struct{}{}:
+			defer func() { <-a.slots }()
+		case <-r.Context().Done():
 			return
 		}
 		mcpHandler.ServeHTTP(w, r)
@@ -411,7 +575,7 @@ func (a *authServer) verifyBearer(_ context.Context, tok string, _ *http.Request
 		}
 	}
 	c, err := a.verify(kindAccess, tok)
-	if err != nil {
+	if err != nil || a.isRevoked(c.Family) {
 		return nil, auth.ErrInvalidToken
 	}
 	return &auth.TokenInfo{UserID: "owner", Expiration: time.Unix(c.Exp, 0)}, nil
@@ -473,7 +637,7 @@ func (a *authServer) register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	name := cleanName(req.ClientName)
-	id := a.sign(claims{Kind: kindClient, Redirects: req.RedirectURIs, Name: name, Nonce: nonce()})
+	id := a.sign(claims{Kind: kindClient, Redirects: req.RedirectURIs, Name: name, Nonce: nonce(), Issued: a.now().Unix()})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  id,
 		"client_id_issued_at":        a.now().Unix(),
@@ -634,19 +798,26 @@ func (a *authServer) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		a.redirectError(w, r, ar, "invalid_request", err.Error())
 		return
 	}
+	// Login CSRF: another site must not be able to post this form (and burn
+	// the owner's attempts). Browsers send Origin or Sec-Fetch-Site on POST.
+	if o := r.Header.Get("Origin"); o != "" && o != a.cfg.BaseURL {
+		plainError(w, http.StatusForbidden, "cross-site request refused")
+		return
+	} else if o == "" {
+		if s := r.Header.Get("Sec-Fetch-Site"); s != "" && s != "same-origin" && s != "none" {
+			plainError(w, http.StatusForbidden, "cross-site request refused")
+			return
+		}
+	}
 	// Each attempt is taken up front and given back when the password is
-	// right, so parallel guesses can't all slip past the limit.
-	now, ip := a.now(), clientIP(r)
-	mine := a.logins.get(ip, now)
+	// right, so parallel guesses can't all slip past the limit. There is no
+	// global limit: it would let anyone lock the owner out, and the password
+	// is generated, so guessing it is hopeless anyway.
+	now, ip := a.now(), a.clientIP(r)
+	mine := a.logins.get(limitKey(ip), now)
 	if !mine.take(now) {
 		log.Printf("authorize: %s locked out after failed attempts", ip)
 		a.renderAuthorize(w, http.StatusTooManyRequests, ar, "Too many failed attempts. Try again in a few minutes.")
-		return
-	}
-	if !a.loginAll.take(now) {
-		mine.give()
-		log.Print("authorize: too many failed attempts overall")
-		a.renderAuthorize(w, http.StatusTooManyRequests, ar, "Too many failed attempts. Try again later.")
 		return
 	}
 	got, want := sha256.Sum256([]byte(r.PostForm.Get("password"))), sha256.Sum256([]byte(a.cfg.Password))
@@ -656,12 +827,13 @@ func (a *authServer) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mine.give()
-	a.loginAll.give()
 	code := a.sign(claims{
 		Kind: kindCode, Exp: now.Add(codeTTL).Unix(), Client: fingerprint(ar.ClientID),
 		Redirect: ar.RedirectURI, Challenge: ar.Challenge, Nonce: nonce(),
 	})
-	log.Printf("authorize: granted to client %s (%q)", fingerprint(ar.ClientID), ar.ClientName)
+	log.Printf("authorize: granted to client %s (%q) from %s", fingerprint(ar.ClientID), ar.ClientName, ip)
+	a.notify("telegram-bot-mcp: a new connection was approved with the owner password.\nClient: %s (%s)\nFrom: %s\nIf this wasn't you, change TELEGRAM_MCP_SECRET and the password now.",
+		ar.ClientName, fingerprint(ar.ClientID), ip)
 	q := url.Values{"code": {code}, "iss": {a.cfg.BaseURL}}
 	if ar.State != "" {
 		q.Set("state", ar.State)
@@ -687,6 +859,7 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fp := fingerprint(clientID)
+	var family string
 	switch f.Get("grant_type") {
 	case "authorization_code":
 		c, err := a.verify(kindCode, f.Get("code"))
@@ -700,32 +873,40 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return
 		}
+		// RFC 9700 4.14/2.1.1: a replayed code or refresh token means one of
+		// two holders is an attacker, so the whole grant is revoked.
 		if !a.spend(c.Nonce, c.Exp) {
-			log.Printf("token: authorization code replayed (client %s)", fp)
+			a.revoke(c.Nonce)
+			log.Printf("token: authorization code replayed (client %s); grant revoked", fp)
+			a.notify("telegram-bot-mcp: an authorization code was used twice (client %s). That grant is revoked; reconnect if it was yours.", fp)
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "code already used")
 			return
 		}
+		family = c.Nonce
 	case "refresh_token":
 		c, err := a.verify(kindRefresh, f.Get("refresh_token"))
-		if err != nil || c.Client != fp {
+		if err != nil || c.Client != fp || c.Family == "" || a.isRevoked(c.Family) {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "invalid refresh token")
 			return
 		}
 		if !a.spend(c.Nonce, c.Exp) {
-			log.Printf("token: refresh token replayed (client %s)", fp)
+			a.revoke(c.Family)
+			log.Printf("token: refresh token replayed (client %s); grant revoked", fp)
+			a.notify("telegram-bot-mcp: a refresh token was used twice (client %s), so it may have leaked. That connection is revoked; reconnect it in Claude.", fp)
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "refresh token already used")
 			return
 		}
+		family = c.Family
 	default:
 		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "use authorization_code or refresh_token")
 		return
 	}
 	now := a.now()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token":  a.sign(claims{Kind: kindAccess, Exp: now.Add(accessTTL).Unix(), Client: fp}),
+		"access_token":  a.sign(claims{Kind: kindAccess, Exp: now.Add(accessTTL).Unix(), Client: fp, Family: family}),
 		"token_type":    "Bearer",
 		"expires_in":    int(accessTTL.Seconds()),
-		"refresh_token": a.sign(claims{Kind: kindRefresh, Exp: now.Add(refreshTTL).Unix(), Client: fp, Nonce: nonce()}),
+		"refresh_token": a.sign(claims{Kind: kindRefresh, Exp: now.Add(refreshTTL).Unix(), Client: fp, Nonce: nonce(), Family: family}),
 	})
 }
 

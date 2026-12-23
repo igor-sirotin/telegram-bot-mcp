@@ -28,8 +28,14 @@ var DefaultDenied = []string{
 // while TELEGRAM_ALLOWED_CHATS is set.
 var inlineOnly = []string{"answerInlineQuery", "answerWebAppQuery", "savePreparedInlineMessage"}
 
-// targetKeys are params that name a chat or user a call acts on.
-var targetKeys = []string{"chat_id", "user_id"}
+// targetKeys are params that name a chat or user a call acts on or reads
+// from. They are checked at the top level and inside targetObjects.
+var targetKeys = []string{"chat_id", "user_id", "from_chat_id", "sender_chat_id"}
+
+// targetObjects are nested params whose own chat_id/user_id name a chat:
+// reply_parameters can quote a message from another chat, scope sets
+// commands for one.
+var targetObjects = []string{"reply_parameters", "scope"}
 
 var (
 	methodName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
@@ -52,6 +58,11 @@ type Policy struct {
 	// NoPaths turns uploads by local path off whatever else is set. The HTTP
 	// mode sets it: a remote client must never read files on the server.
 	NoPaths bool
+	// NoFetch refuses parameters that make Telegram's servers fetch a URL
+	// (files by URL, images in rich messages) and turns link previews off,
+	// so a prompt injection can't leak data in a URL's query string even
+	// through an allowed chat. The HTTP mode sets it.
+	NoFetch bool
 }
 
 func lowerSet(items []string) map[string]bool {
@@ -168,18 +179,45 @@ func (p *Policy) CheckMethod(method string) error {
 // value that was allowed. Keys that differ from a target key only in case are
 // refused rather than guessed at.
 func (p *Policy) CheckTargets(params map[string]any) error {
+	if err := p.checkTargetsIn(params, ""); err != nil {
+		return err
+	}
+	for _, o := range targetObjects {
+		for k := range params {
+			if k != o && strings.EqualFold(k, o) {
+				return fmt.Errorf("param %q: use %q", k, o)
+			}
+		}
+		if v, ok := params[o]; ok && v != nil {
+			m, ok := v.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s must be an object", o)
+			}
+			if err := p.checkTargetsIn(m, o+"."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Policy) checkTargetsIn(params map[string]any, prefix string) error {
 	for k := range params {
 		for _, t := range targetKeys {
 			if k != t && strings.EqualFold(k, t) {
-				return fmt.Errorf("param %q: use %q", k, t)
+				return fmt.Errorf("param %s%q: use %q", prefix, k, t)
 			}
 		}
 	}
 	if p.Chats == nil {
 		return nil
 	}
-	if _, ok := params["inline_message_id"]; ok {
-		return errors.New("inline_message_id is refused while TELEGRAM_ALLOWED_CHATS is set; edit by chat_id and message_id")
+	if prefix == "" {
+		for _, k := range []string{"inline_message_id", "business_connection_id"} {
+			if _, ok := params[k]; ok {
+				return fmt.Errorf("%s is refused while TELEGRAM_ALLOWED_CHATS is set", k)
+			}
+		}
 	}
 	for _, k := range targetKeys {
 		v, ok := params[k]
@@ -188,15 +226,75 @@ func (p *Policy) CheckTargets(params map[string]any) error {
 		}
 		id, err := targetString(v)
 		if err != nil {
-			return fmt.Errorf("%s: %w", k, err)
+			return fmt.Errorf("%s%s: %w", prefix, k, err)
 		}
 		if !p.Chats[id] {
-			return fmt.Errorf("%s %s is not in TELEGRAM_ALLOWED_CHATS", k, id)
+			return fmt.Errorf("%s%s %s is not in TELEGRAM_ALLOWED_CHATS", prefix, k, id)
 		}
 		if n, err := strconv.ParseInt(id, 10, 64); err == nil {
 			params[k] = n
 		} else {
 			params[k] = id
+		}
+	}
+	return nil
+}
+
+// fileKeys are params (at any depth) that take an InputFile, which may be a
+// URL for Telegram to download.
+var fileKeys = map[string]bool{
+	"photo": true, "document": true, "video": true, "audio": true, "animation": true, "voice": true,
+	"video_note": true, "sticker": true, "thumbnail": true, "thumb": true, "cover": true, "media": true,
+	"png_sticker": true, "tgs_sticker": true, "webm_sticker": true, "photo_url": true, "thumbnail_url": true,
+}
+
+var (
+	fetchURL     = regexp.MustCompile(`(?i)^\s*https?:`)
+	richFetchURL = regexp.MustCompile(`(?i)(\bsrc\s*=\s*["']?\s*https?:)|(!\[[^\]]*\]\(\s*<?\s*https?:)`)
+)
+
+// linkPreviewMethods take link_preview_options.
+var linkPreviewMethods = map[string]bool{"sendmessage": true, "editmessagetext": true}
+
+// CheckFetch enforces NoFetch: it refuses URLs in file params and external
+// images in rich messages, and disables link previews.
+func (p *Policy) CheckFetch(method string, params map[string]any) error {
+	if !p.NoFetch {
+		return nil
+	}
+	if err := checkNoFetch(params, ""); err != nil {
+		return err
+	}
+	if linkPreviewMethods[strings.ToLower(method)] {
+		params["link_preview_options"] = map[string]any{"is_disabled": true}
+	}
+	return nil
+}
+
+func checkNoFetch(v any, path string) error {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, x := range v {
+			kp := path + k
+			if s, ok := x.(string); ok {
+				lk := strings.ToLower(k)
+				if fileKeys[lk] && fetchURL.MatchString(s) {
+					return fmt.Errorf("%s: files by URL are refused on this server (Telegram would fetch the URL); use upload with the content inline", kp)
+				}
+				if (lk == "html" || lk == "markdown") && richFetchURL.MatchString(s) {
+					return fmt.Errorf("%s: external images are refused on this server; pass them in media and upload them inline", kp)
+				}
+				continue
+			}
+			if err := checkNoFetch(x, kp+"."); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, x := range v {
+			if err := checkNoFetch(x, fmt.Sprintf("%s%d.", path, i)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

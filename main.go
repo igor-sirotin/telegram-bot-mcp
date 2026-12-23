@@ -13,8 +13,11 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"sort"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -93,7 +96,20 @@ func runHTTP(addr string, client *Client, policy *Policy) error {
 	if policy.Chats == nil {
 		return errors.New("HTTP mode needs TELEGRAM_ALLOWED_CHATS")
 	}
+	if policy.Allowed == nil {
+		return errors.New("HTTP mode needs TELEGRAM_ALLOWED_METHODS (e.g. sendMessage,sendRichMessage,sendDocument,sendPhoto)")
+	}
 	policy.NoPaths = true
+	policy.NoFetch = true
+	if owner := ownerChat(policy); owner != nil {
+		cfg.Notify = func(text string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, err := client.Call(ctx, "sendMessage", map[string]any{"chat_id": owner, "text": text}); err != nil {
+				log.Printf("notify: %v", err)
+			}
+		}
+	}
 	if v, ok := os.LookupEnv("TELEGRAM_MAX_UPLOAD_MB"); !ok || strings.TrimSpace(v) == "" {
 		policy.MaxUploadBytes = defaultRemoteUploadBytes
 	}
@@ -103,6 +119,25 @@ func runHTTP(addr string, client *Client, policy *Policy) error {
 	defer stop()
 	log.Printf("%s serving %s/mcp on %s", version, cfg.BaseURL, addr)
 	return RunHTTP(ctx, addr, NewHTTPHandler(NewServer(client, policy), cfg, maxBody))
+}
+
+// ownerChat is the first numeric chat in the allowlist, where grant and
+// replay alerts go.
+func ownerChat(p *Policy) any {
+	ids := make([]string, 0, len(p.Chats))
+	for c := range p.Chats {
+		ids = append(ids, c)
+	}
+	sort.Strings(ids)
+	for _, c := range ids {
+		if n, err := strconv.ParseInt(c, 10, 64); err == nil {
+			return n
+		}
+	}
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return nil
 }
 
 // loadToken reads TELEGRAM_BOT_TOKEN, or on macOS falls back to the login

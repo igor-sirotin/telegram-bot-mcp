@@ -107,7 +107,9 @@ With `TELEGRAM_ALLOWED_CHATS` set:
 - `upload` may read local files by absolute path: anywhere except hidden files and folders (`.ssh`, `.aws`, `.env`,
   `.git`, ...) and `~/Library` (Keychains, and Claude Desktop's config with this server's token), or only under
   `TELEGRAM_UPLOAD_DIRS` if set. With neither setting, uploads by path are off and only inline `text`/`base64` content works.
-- Calls with `inline_message_id`, and `answerInlineQuery`, `answerWebAppQuery`, `savePreparedInlineMessage` are refused:
+- `from_chat_id`, `sender_chat_id`, and `chat_id`/`user_id` inside `reply_parameters` and `scope`, are checked the
+  same way (they read from, quote or target a chat).
+- Calls with `inline_message_id` or `business_connection_id`, and `answerInlineQuery`, `answerWebAppQuery`, `savePreparedInlineMessage` are refused:
   their destination isn't a chat id, so the list can't cover them.
 - Methods with no target at all (`getMe`, `setMyCommands`, `answerCallbackQuery`, ...) still work.
 
@@ -128,36 +130,48 @@ docker build -t telegram-bot-mcp .
 docker run --env-file .env -p 127.0.0.1:8093:8093 telegram-bot-mcp   # default command: -http :8093, so publish on loopback only
 ```
 
-Put it behind a TLS reverse proxy, then add `https://<host>/mcp` in Claude under Settings, Connectors, Add custom
-connector.
+Put it behind a TLS reverse proxy that sets `X-Forwarded-For`, then add `https://<host>/mcp` in Claude under Settings,
+Connectors, Add custom connector.
 
 | Variable | Effect |
 | --- | --- |
 | `TELEGRAM_MCP_PUBLIC_URL` | Required. The public origin, e.g. `https://mcp.example.com` (https only). |
-| `TELEGRAM_MCP_SECRET` | Required, 32+ characters (`openssl rand -hex 32`). Signs client ids, codes and tokens; change it to revoke all of them. |
-| `TELEGRAM_MCP_PASSWORD` | Required, 16+ characters. Typed on the authorize page. Use a generated one. |
-| `TELEGRAM_MCP_STATIC_TOKEN` | Optional, 32+ characters. Also accepted as `Authorization: Bearer <token>`, for clients that send a fixed header instead of OAuth. |
+| `TELEGRAM_MCP_SECRET` | Required, 32+ characters (`openssl rand -hex 32`). Signs client ids, codes and tokens. |
+| `TELEGRAM_MCP_PASSWORD` | Required, 20+ characters, from a password generator. Typed on the authorize page. |
+| `TELEGRAM_MCP_STATE_FILE` | Recommended. A file on a volume that keeps spent codes and refresh tokens and revoked grants across restarts. |
+| `TELEGRAM_MCP_TRUSTED_PROXIES` | Peers whose `X-Forwarded-For` is used for the client address. Default `127.0.0.1,::1`. Only the reverse proxy belongs here. |
+| `TELEGRAM_MCP_STATIC_TOKEN` | Optional, 32+ characters. Also accepted as `Authorization: Bearer <token>`, for clients that send a fixed header instead of OAuth. Never expires; prefer OAuth. |
+
+Values that look like an unfilled `.env` line (starting with `#`, `$(` or containing `openssl `) are refused, because
+Docker Compose reads `KEY=   # comment` as the value `# comment`.
 
 HTTP mode is stricter than stdio:
 
-- `TELEGRAM_ALLOWED_CHATS` is required; the server won't start without it.
-- Uploads by local path are off. Files go inline (`text` or `base64`) or as a URL or `file_id`.
-- `TELEGRAM_MAX_UPLOAD_MB` defaults to 10 (the request carries the file base64-encoded); request bodies are capped to match.
+- `TELEGRAM_ALLOWED_CHATS` and `TELEGRAM_ALLOWED_METHODS` are both required; the server won't start without them.
+- Nothing makes Telegram fetch a URL, so data can't leave in a query string even through an allowed chat: files and
+  media by URL (`photo`, `document`, `media`, `rich_message.media`, ...) and external images in rich messages are
+  refused, and `link_preview_options` is forced to `{"is_disabled": true}`. Send files inline with `upload`, or by
+  `file_id`.
+- Uploads by local path are off.
+- `TELEGRAM_MAX_UPLOAD_MB` defaults to 5 (the request carries the file base64-encoded, and decoding holds several
+  copies); request bodies are capped to match, and at most 4 `/mcp` requests run at once. Give the container about
+  256 MB and `GOMEMLIMIT=200MiB`.
 - Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`, and the `claude.com` one) can be registered as a
-  redirect URI, PKCE S256 is required, and codes and refresh tokens are single use (refresh tokens rotate).
-- 5 wrong passwords from one address lock it out of the authorize page, with one more attempt every 3 minutes; the
-  client address comes from `X-Forwarded-For` only when the peer is a loopback or private address (the reverse proxy, or
-  Docker's bridge in front of the container), so don't expose the port to other hosts on a private network. Above that, 100 wrong
-  passwords an hour in total. The password must have 16+ characters, 8 of them distinct. `/register` allows 30 a
-  minute, `/mcp` bursts of 60 requests, then one a second.
-- The authorize page sends `frame-ancestors 'none'`, `no-store` and `no-referrer`, and tells you to continue only if
-  you started the connection yourself: anyone can register a client, so never approve a link someone sent you.
-- Nothing is stored. Restarting the server forgets which codes and refresh tokens were spent; their signatures and
-  expiry still hold.
+  redirect URI, PKCE S256 is required, and codes and refresh tokens are single use with rotation. A replayed code or
+  refresh token revokes that whole grant (RFC 9700) and alerts you.
+- Every approved connection sends an alert to the first allowed chat, with the client and its address. If you didn't
+  just connect, change the secret and the password.
+- The authorize page refuses cross-site posts (Origin / Sec-Fetch-Site), sends `frame-ancestors 'none'`, `no-store` and
+  `no-referrer`, and tells you to continue only if you started the connection yourself: anyone can register a client,
+  so never approve a link someone sent you.
+- 5 wrong passwords from one address (IPv6: one /64) lock it out, with one more attempt every 3 minutes. There is no
+  global lockout, so nobody can lock you out; a generated 20+ character password makes guessing hopeless anyway.
+  `/mcp` allows bursts of 60 requests, then one a second.
+- Signing keys are derived from the secret, the public URL and the password, so tokens are only valid on this server,
+  and changing the secret or the password revokes every client and token.
 
-Use a separate bot for it, and narrow `TELEGRAM_ALLOWED_METHODS` to what remote jobs need, e.g.
-`sendMessage,sendRichMessage,sendDocument,sendPhoto`. Anyone with the password, or a token, can send what those methods
-allow to the allowed chats, and nothing else.
+Use a separate bot for it. Anyone with the password, or a token, can send what the allowed methods allow to the
+allowed chats, and nothing else.
 
 ## Security notes
 
