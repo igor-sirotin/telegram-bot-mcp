@@ -106,9 +106,20 @@ func authForm(clientID string) url.Values {
 // login posts the password and returns the status and Location.
 func (he *httpEnv) login(t *testing.T, form url.Values, password string) (int, *url.URL) {
 	t.Helper()
+	return he.loginFrom(t, form, password, "")
+}
+
+// loginFrom posts as the edge proxy would for client ip (empty: no header).
+func (he *httpEnv) loginFrom(t *testing.T, form url.Values, password, ip string) (int, *url.URL) {
+	t.Helper()
 	form = cloneValues(form)
 	form.Set("password", password)
-	resp, err := noRedirect.PostForm(he.URL+"/authorize", form)
+	req, _ := http.NewRequest("POST", he.URL+"/authorize", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if ip != "" {
+		req.Header.Set("X-Forwarded-For", "203.0.113.250, "+ip)
+	}
+	resp, err := noRedirect.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,9 +389,25 @@ func TestHTTPPasswordLockout(t *testing.T) {
 	if status, _ := he.login(t, authForm(clientID), testPassword); status != http.StatusTooManyRequests {
 		t.Fatalf("locked out but got %d", status)
 	}
+	// Another address (as forwarded by the edge proxy) is not locked out.
+	if status, _ := he.loginFrom(t, authForm(clientID), testPassword, "198.51.100.7"); status != http.StatusFound {
+		t.Fatalf("other client IP: %d", status)
+	}
+	for i := 0; i < 5; i++ {
+		he.loginFrom(t, authForm(clientID), "wrong password!!", "198.51.100.8")
+	}
+	if status, _ := he.loginFrom(t, authForm(clientID), testPassword, "198.51.100.8"); status != http.StatusTooManyRequests {
+		t.Fatalf("forwarded IP not locked: %d", status)
+	}
 	he.auth.now = func() time.Time { return time.Now().Add(4 * time.Minute) }
 	if status, _ := he.login(t, authForm(clientID), testPassword); status != http.StatusFound {
 		t.Fatalf("after cool-down: %d", status)
+	}
+	// A correct password gives its attempt back.
+	for i := 0; i < 10; i++ {
+		if status, _ := he.loginFrom(t, authForm(clientID), testPassword, "198.51.100.9"); status != http.StatusFound {
+			t.Fatalf("correct login %d: %d", i, status)
+		}
 	}
 }
 
@@ -462,6 +489,17 @@ func TestHTTPConfigErrors(t *testing.T) {
 	if err != nil || cfg.BaseURL != "https://mcp.example.com" {
 		t.Fatalf("good config: %v %v", cfg, err)
 	}
+	upper := map[string]string{"TELEGRAM_MCP_PUBLIC_URL": "https://MCP.Example.com/"}
+	cfg, err = HTTPConfigFromEnv(func(k string) (string, bool) {
+		if v, ok := upper[k]; ok {
+			return v, true
+		}
+		v, ok := good[k]
+		return v, ok
+	})
+	if err != nil || cfg.BaseURL != "https://mcp.example.com" {
+		t.Fatalf("host not lowercased: %v %v", cfg, err)
+	}
 	for name, change := range map[string][2]string{
 		"no url":         {"TELEGRAM_MCP_PUBLIC_URL", ""},
 		"plain http":     {"TELEGRAM_MCP_PUBLIC_URL", "http://mcp.example.com"},
@@ -469,6 +507,8 @@ func TestHTTPConfigErrors(t *testing.T) {
 		"with userinfo":  {"TELEGRAM_MCP_PUBLIC_URL", "https://a:b@mcp.example.com"},
 		"short secret":   {"TELEGRAM_MCP_SECRET", "short"},
 		"short password": {"TELEGRAM_MCP_PASSWORD", "short"},
+		"repetitive":     {"TELEGRAM_MCP_PASSWORD", "aaaaaaaaaaaaaaaabbbb"},
+		"default port":   {"TELEGRAM_MCP_PUBLIC_URL", "https://mcp.example.com:443"},
 		"same password":  {"TELEGRAM_MCP_PASSWORD", testSecret},
 		"short static":   {"TELEGRAM_MCP_STATIC_TOKEN", "short"},
 		"static=secret":  {"TELEGRAM_MCP_STATIC_TOKEN", testSecret},

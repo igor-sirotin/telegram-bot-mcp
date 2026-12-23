@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -74,7 +76,10 @@ func HTTPConfigFromEnv(getenv func(string) (string, bool)) (*HTTPConfig, error) 
 	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
 		return nil, errors.New("TELEGRAM_MCP_PUBLIC_URL must use https")
 	}
-	cfg.BaseURL = u.Scheme + "://" + u.Host
+	if u.Port() != "" && ((u.Scheme == "https" && u.Port() == "443") || (u.Scheme == "http" && u.Port() == "80")) {
+		return nil, fmt.Errorf("TELEGRAM_MCP_PUBLIC_URL: leave out the default port in %q", base)
+	}
+	cfg.BaseURL = u.Scheme + "://" + strings.ToLower(u.Host)
 
 	secret := get("TELEGRAM_MCP_SECRET")
 	if len(secret) < 32 {
@@ -85,6 +90,9 @@ func HTTPConfigFromEnv(getenv func(string) (string, bool)) (*HTTPConfig, error) 
 	cfg.Password = get("TELEGRAM_MCP_PASSWORD")
 	if len(cfg.Password) < 16 {
 		return nil, errors.New("TELEGRAM_MCP_PASSWORD must be at least 16 characters")
+	}
+	if distinct(cfg.Password) < 8 {
+		return nil, errors.New("TELEGRAM_MCP_PASSWORD is too repetitive; generate one (openssl rand -base64 18)")
 	}
 	if cfg.Password == secret {
 		return nil, errors.New("TELEGRAM_MCP_PASSWORD must differ from TELEGRAM_MCP_SECRET")
@@ -100,6 +108,14 @@ func HTTPConfigFromEnv(getenv func(string) (string, bool)) (*HTTPConfig, error) 
 		cfg.StaticToken = v
 	}
 	return cfg, nil
+}
+
+func distinct(s string) int {
+	seen := map[rune]bool{}
+	for _, r := range s {
+		seen[r] = true
+	}
+	return len(seen)
 }
 
 // claims is the payload of everything the server signs. Kind keeps one kind
@@ -127,20 +143,24 @@ type authServer struct {
 	keys map[string][]byte
 	now  func() time.Time
 
-	mu    sync.Mutex
-	used  map[string]time.Time // spent code and refresh nonces, until they expire
-	login *bucket              // failed password attempts
-	calls *bucket              // MCP requests
+	mu       sync.Mutex
+	used     map[string]time.Time // spent code and refresh nonces, until they expire
+	logins   *limiter             // failed password attempts, per client IP
+	loginAll *bucket              // failed password attempts in total
+	regs     *bucket              // client registrations
+	calls    *bucket              // MCP requests
 }
 
 func newAuthServer(cfg *HTTPConfig) *authServer {
 	a := &authServer{
-		cfg:   cfg,
-		keys:  map[string][]byte{},
-		now:   time.Now,
-		used:  map[string]time.Time{},
-		login: newBucket(5, 3*time.Minute),
-		calls: newBucket(60, time.Second),
+		cfg:      cfg,
+		keys:     map[string][]byte{},
+		now:      time.Now,
+		used:     map[string]time.Time{},
+		logins:   newLimiter(5, 3*time.Minute),
+		loginAll: newBucket(100, 36*time.Second), // 100 an hour
+		regs:     newBucket(30, time.Minute),
+		calls:    newBucket(60, time.Second),
 	}
 	for _, k := range []string{kindClient, kindCode, kindAccess, kindRefresh} {
 		m := hmac.New(sha256.New, cfg.Secret)
@@ -150,7 +170,10 @@ func newAuthServer(cfg *HTTPConfig) *authServer {
 	return a
 }
 
-var b64 = base64.RawURLEncoding
+// pkceVerifier is RFC 7636's code_verifier syntax.
+var pkceVerifier = regexp.MustCompile(`^[A-Za-z0-9._~-]{43,128}$`)
+
+var b64 = base64.RawURLEncoding.Strict()
 
 func (a *authServer) sign(c claims) string {
 	payload, _ := json.Marshal(c)
@@ -259,14 +282,6 @@ func (b *bucket) refill(now time.Time) {
 	b.last = now
 }
 
-// has reports whether an event is allowed now, without taking it.
-func (b *bucket) has(now time.Time) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.refill(now)
-	return b.tokens >= 1
-}
-
 // take uses up one event; false if none was left.
 func (b *bucket) take(now time.Time) bool {
 	b.mu.Lock()
@@ -277,6 +292,66 @@ func (b *bucket) take(now time.Time) bool {
 	}
 	b.tokens--
 	return true
+}
+
+// give returns an event taken by take.
+func (b *bucket) give() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.tokens = min(b.size, b.tokens+1)
+}
+
+// limiter keeps one bucket per key (client IP).
+type limiter struct {
+	mu      sync.Mutex
+	size    int
+	per     time.Duration
+	buckets map[string]*bucket
+}
+
+func newLimiter(size int, per time.Duration) *limiter {
+	return &limiter{size: size, per: per, buckets: map[string]*bucket{}}
+}
+
+func (l *limiter) get(key string, now time.Time) *bucket {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.buckets) > 10000 { // forget keys whose bucket has refilled
+		for k, b := range l.buckets {
+			b.mu.Lock()
+			b.refill(now)
+			full := b.tokens >= b.size
+			b.mu.Unlock()
+			if full {
+				delete(l.buckets, k)
+			}
+		}
+	}
+	b, ok := l.buckets[key]
+	if !ok {
+		b = newBucket(l.size, l.per)
+		l.buckets[key] = b
+	}
+	return b
+}
+
+// clientIP is the caller's address. Behind the edge proxy every request comes
+// from loopback, so there the last X-Forwarded-For entry (the one the proxy
+// added) is used; it is never trusted from a non-loopback peer.
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if isLoopback(host) {
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+			parts := strings.Split(xff[len(xff)-1], ",")
+			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return host
 }
 
 // NewHTTPHandler serves the MCP endpoint and the OAuth endpoints Claude uses.
@@ -299,6 +374,7 @@ func newHTTPHandler(server *mcp.Server, cfg *HTTPConfig, maxBody int64) (http.Ha
 	})
 	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !a.calls.take(a.now()) {
+			w.Header().Set("Retry-After", "1")
 			http.Error(w, "too many requests", http.StatusTooManyRequests)
 			return
 		}
@@ -372,6 +448,11 @@ func (a *authServer) metadata(w http.ResponseWriter, _ *http.Request) {
 // the registration, so nothing is stored. Every client is public (PKCE, no
 // secret) whatever token_endpoint_auth_method it asks for; the response says so.
 func (a *authServer) register(w http.ResponseWriter, r *http.Request) {
+	if !a.regs.take(a.now()) {
+		w.Header().Set("Retry-After", "60")
+		oauthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many registrations")
+		return
+	}
 	var req struct {
 		RedirectURIs []string `json:"redirect_uris"`
 		ClientName   string   `json:"client_name"`
@@ -392,7 +473,6 @@ func (a *authServer) register(w http.ResponseWriter, r *http.Request) {
 	}
 	name := cleanName(req.ClientName)
 	id := a.sign(claims{Kind: kindClient, Redirects: req.RedirectURIs, Name: name, Nonce: nonce()})
-	log.Printf("registered client %s (%q)", fingerprint(id), name)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  id,
 		"client_id_issued_at":        a.now().Unix(),
@@ -473,7 +553,8 @@ var authorizeTmpl = template.Must(template.New("authorize").Parse(`<!doctype htm
 input{font:inherit;width:100%;box-sizing:border-box;padding:.5rem;margin:.5rem 0}button{font:inherit;padding:.5rem 1rem}
 .err{color:#b00}</style></head><body>
 <h1>Connect telegram-bot-mcp</h1>
-<p><b>{{.ClientName}}</b> wants to send Telegram messages as this bot. It will return to <code>{{.Host}}</code>.</p>
+<p>A client calling itself <b>{{.ClientName}}</b> wants to send Telegram messages as this bot. It will return to <code>{{.Host}}</code>.</p>
+<p>Only continue if you just pressed Connect in your own Claude account. Never enter the password from a link someone sent you.</p>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 <form method="post" action="/authorize">
 {{range $k, $v := .Fields}}<input type="hidden" name="{{$k}}" value="{{$v}}">{{end}}
@@ -552,19 +633,29 @@ func (a *authServer) authorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		a.redirectError(w, r, ar, "invalid_request", err.Error())
 		return
 	}
-	now := a.now()
-	if !a.login.has(now) {
-		log.Printf("authorize: locked after failed attempts (client %s)", fingerprint(ar.ClientID))
+	// Each attempt is taken up front and given back when the password is
+	// right, so parallel guesses can't all slip past the limit.
+	now, ip := a.now(), clientIP(r)
+	mine := a.logins.get(ip, now)
+	if !mine.take(now) {
+		log.Printf("authorize: %s locked out after failed attempts", ip)
 		a.renderAuthorize(w, http.StatusTooManyRequests, ar, "Too many failed attempts. Try again in a few minutes.")
+		return
+	}
+	if !a.loginAll.take(now) {
+		mine.give()
+		log.Print("authorize: too many failed attempts overall")
+		a.renderAuthorize(w, http.StatusTooManyRequests, ar, "Too many failed attempts. Try again later.")
 		return
 	}
 	got, want := sha256.Sum256([]byte(r.PostForm.Get("password"))), sha256.Sum256([]byte(a.cfg.Password))
 	if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-		a.login.take(now)
-		log.Printf("authorize: wrong password (client %s)", fingerprint(ar.ClientID))
+		log.Printf("authorize: wrong password from %s", ip)
 		a.renderAuthorize(w, http.StatusUnauthorized, ar, "Wrong password.")
 		return
 	}
+	mine.give()
+	a.loginAll.give()
 	code := a.sign(claims{
 		Kind: kindCode, Exp: now.Add(codeTTL).Unix(), Client: fingerprint(ar.ClientID),
 		Redirect: ar.RedirectURI, Challenge: ar.Challenge, Nonce: nonce(),
@@ -603,7 +694,7 @@ func (a *authServer) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sum := sha256.Sum256([]byte(f.Get("code_verifier")))
-		if v := f.Get("code_verifier"); len(v) < 43 || len(v) > 128 ||
+		if v := f.Get("code_verifier"); !pkceVerifier.MatchString(v) ||
 			subtle.ConstantTimeCompare([]byte(b64.EncodeToString(sum[:])), []byte(c.Challenge)) != 1 {
 			oauthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return

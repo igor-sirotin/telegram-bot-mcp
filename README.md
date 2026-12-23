@@ -125,7 +125,7 @@ server's `/authorize` page, and Claude gets a 1-hour access token and a 30-day r
 
 ```sh
 docker build -t telegram-bot-mcp .
-docker run --env-file .env -p 127.0.0.1:8093:8093 telegram-bot-mcp   # default command: -http :8093
+docker run --env-file .env -p 127.0.0.1:8093:8093 telegram-bot-mcp   # default command: -http :8093, so publish on loopback only
 ```
 
 Put it behind a TLS reverse proxy, then add `https://<host>/mcp` in Claude under Settings, Connectors, Add custom
@@ -145,9 +145,12 @@ HTTP mode is stricter than stdio:
 - `TELEGRAM_MAX_UPLOAD_MB` defaults to 10 (the request carries the file base64-encoded); request bodies are capped to match.
 - Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`, and the `claude.com` one) can be registered as a
   redirect URI, PKCE S256 is required, and codes and refresh tokens are single use (refresh tokens rotate).
-- 5 wrong passwords lock the authorize page; it unlocks one attempt every 3 minutes, so guessing is capped at
-  about 480 tries a day. `/mcp` allows bursts of 60 requests, then one a second.
-- The authorize page sends `frame-ancestors 'none'`, `no-store` and `no-referrer`.
+- 5 wrong passwords from one address lock it out of the authorize page, with one more attempt every 3 minutes; the
+  client address comes from `X-Forwarded-For` only when the peer is loopback (the reverse proxy). Above that, 100 wrong
+  passwords an hour in total. The password must have 16+ characters, 8 of them distinct. `/register` allows 30 a
+  minute, `/mcp` bursts of 60 requests, then one a second.
+- The authorize page sends `frame-ancestors 'none'`, `no-store` and `no-referrer`, and tells you to continue only if
+  you started the connection yourself: anyone can register a client, so never approve a link someone sent you.
 - Nothing is stored. Restarting the server forgets which codes and refresh tokens were spent; their signatures and
   expiry still hold.
 
