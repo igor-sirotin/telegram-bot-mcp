@@ -146,7 +146,8 @@ HTTP mode is stricter than stdio:
 - Only Claude's callback (`https://claude.ai/api/mcp/auth_callback`, and the `claude.com` one) can be registered as a
   redirect URI, PKCE S256 is required, and codes and refresh tokens are single use (refresh tokens rotate).
 - 5 wrong passwords from one address lock it out of the authorize page, with one more attempt every 3 minutes; the
-  client address comes from `X-Forwarded-For` only when the peer is loopback (the reverse proxy). Above that, 100 wrong
+  client address comes from `X-Forwarded-For` only when the peer is a loopback or private address (the reverse proxy, or
+  Docker's bridge in front of the container), so don't expose the port to other hosts on a private network. Above that, 100 wrong
   passwords an hour in total. The password must have 16+ characters, 8 of them distinct. `/register` allows 30 a
   minute, `/mcp` bursts of 60 requests, then one a second.
 - The authorize page sends `frame-ancestors 'none'`, `no-store` and `no-referrer`, and tells you to continue only if

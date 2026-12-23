@@ -335,15 +335,16 @@ func (l *limiter) get(key string, now time.Time) *bucket {
 	return b
 }
 
-// clientIP is the caller's address. Behind the edge proxy every request comes
-// from loopback, so there the last X-Forwarded-For entry (the one the proxy
-// added) is used; it is never trusted from a non-loopback peer.
+// clientIP is the caller's address. Behind a reverse proxy every request
+// comes from loopback, or in a container from the Docker bridge (a private
+// address), so from such a peer the last X-Forwarded-For entry (the one the
+// proxy added) is used. A public peer's header is never trusted.
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if isLoopback(host) {
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate()) {
 		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 			parts := strings.Split(xff[len(xff)-1], ",")
 			if ip := net.ParseIP(strings.TrimSpace(parts[len(parts)-1])); ip != nil {
