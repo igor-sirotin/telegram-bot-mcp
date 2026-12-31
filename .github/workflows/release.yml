@@ -29,6 +29,7 @@ jobs:
               -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
               -o "dist/telegram-bot-mcp-${os}-${arch}" .
           done
+          scripts/notices.sh > dist/THIRD_PARTY_NOTICES.txt
           cd dist && sha256sum * > SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
         env:

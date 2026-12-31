@@ -4,3 +4,6 @@
 !*.go
 *_test.go
 !icon.svg
+!scripts/
+!scripts/notices.sh
+!LICENSE

@@ -198,3 +198,10 @@ go vet ./...
 ```
 
 Releases: push a `vX.Y.Z` tag; the Release workflow builds the binaries and attaches them with `SHA256SUMS`.
+
+## License
+
+[Apache License 2.0](LICENSE). Release binaries contain third-party Go packages; their licenses are in
+`THIRD_PARTY_NOTICES.txt`, attached to each release and included in the Docker image.
+
+Not affiliated with, endorsed by or connected to Telegram. The name is used only to say which API this works with.
